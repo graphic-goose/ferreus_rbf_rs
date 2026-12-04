@@ -154,13 +154,13 @@ impl KernelParams {
         *,
         spheroidal_order=None,
         base_range=None,
-        total_sill=None,
+        partial_sill=None,
     ))]
     fn new(
         kernel_type: FmmKernelType,
         spheroidal_order: Option<SpheroidalOrder>,
         base_range: Option<f64>,
-        total_sill: Option<f64>,
+        partial_sill: Option<f64>,
     ) -> PyResult<Self> {
         let fmm_kt = match kernel_type {
             FmmKernelType::LinearRbf => KernelType::LinearRbf,
@@ -193,8 +193,8 @@ impl KernelParams {
         if let Some(v) = base_range {
             builder = builder.base_range(v);
         }
-        if let Some(v) = total_sill {
-            builder = builder.total_sill(v);
+        if let Some(v) = partial_sill {
+            builder = builder.partial_sill(v);
         }
         let inner = builder.build();
 

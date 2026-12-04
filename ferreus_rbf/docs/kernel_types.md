@@ -49,7 +49,7 @@ r_{s} = \kappa_{m}{r / R}
 
 with
 
-- s = total sill
+- s = partial sill
 - R = base range
 
 The Spheroidal family of covariance functions have the same

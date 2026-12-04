@@ -81,7 +81,7 @@ class RBFKernelType(Enum):
 
     with
 
-    - s = total sill
+    - s = partial sill
     - R = base range
     
     !!! info "Spheroidal RBF Functions"

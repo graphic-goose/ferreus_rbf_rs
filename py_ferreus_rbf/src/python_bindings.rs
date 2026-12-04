@@ -535,45 +535,42 @@ impl InterpolantSettings {
         total_sill: Option<f64>,
         fitting_accuracy: Option<FittingAccuracy>,
     ) -> PyResult<Self> {
-        Ok(Self {
-            inner: ferreus_rbf::interpolant_config::InterpolantSettings {
-                kernel_type: kernel_type.into(),
-                spheroidal_order: match spheroidal_order.is_some() {
-                    true => match spheroidal_order.unwrap() {
-                        SpheroidalOrder::Three => {
-                            ferreus_rbf::interpolant_config::SpheroidalOrder::Three
-                        }
-                        SpheroidalOrder::Five => {
-                            ferreus_rbf::interpolant_config::SpheroidalOrder::Five
-                        }
-                        SpheroidalOrder::Seven => {
-                            ferreus_rbf::interpolant_config::SpheroidalOrder::Seven
-                        }
-                        SpheroidalOrder::Nine => {
-                            ferreus_rbf::interpolant_config::SpheroidalOrder::Nine
-                        }
-                    },
-                    false => ferreus_rbf::interpolant_config::SpheroidalOrder::Three,
-                },
-                drift: {
-                    match drift.is_some() {
-                        true => drift.unwrap().into(),
-                        false => ferreus_rbf::interpolant_config::get_min_drift(kernel_type.into()),
+        let inner = ferreus_rbf::interpolant_config::InterpolantSettings {
+            kernel_type: kernel_type.into(),
+            spheroidal_order: match spheroidal_order.is_some() {
+                true => match spheroidal_order.unwrap() {
+                    SpheroidalOrder::Three => {
+                        ferreus_rbf::interpolant_config::SpheroidalOrder::Three
                     }
-                },
-                nugget: nugget.unwrap_or(0.0),
-                base_range: base_range.unwrap_or(1.0),
-                total_sill: total_sill.unwrap_or(1.0),
-                basis_size: 0,
-                polynomial_degree: -1,
-                fitting_accuracy: {
-                    match fitting_accuracy.is_some() {
-                        true => fitting_accuracy.unwrap().inner,
-                        false => FittingAccuracy::default().inner,
+                    SpheroidalOrder::Five => ferreus_rbf::interpolant_config::SpheroidalOrder::Five,
+                    SpheroidalOrder::Seven => {
+                        ferreus_rbf::interpolant_config::SpheroidalOrder::Seven
                     }
+                    SpheroidalOrder::Nine => ferreus_rbf::interpolant_config::SpheroidalOrder::Nine,
                 },
+                false => ferreus_rbf::interpolant_config::SpheroidalOrder::Three,
             },
-        })
+            drift: {
+                match drift.is_some() {
+                    true => drift.unwrap().into(),
+                    false => ferreus_rbf::interpolant_config::get_min_drift(kernel_type.into()),
+                }
+            },
+            nugget: nugget.unwrap_or(0.0),
+            base_range: base_range.unwrap_or(1.0),
+            total_sill: total_sill.unwrap_or(1.0),
+            basis_size: 0,
+            polynomial_degree: -1,
+            fitting_accuracy: {
+                match fitting_accuracy.is_some() {
+                    true => fitting_accuracy.unwrap().inner,
+                    false => FittingAccuracy::default().inner,
+                }
+            },
+        };
+        inner.validate().map_err(PyValueError::new_err)?;
+
+        Ok(Self { inner })
     }
 }
 

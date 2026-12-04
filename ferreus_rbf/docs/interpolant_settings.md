@@ -59,7 +59,7 @@ use ferreus_rbf::{interpolant_config::{RBFKernelType, InterpolantSettings, Drift
 let interpolant_settings = InterpolantSettings::builder(RBFKernelType::Spheroidal)
     .spheroidal_order(SpheroidalOrder::Five)
     .drift(Drift::Constant)
-    .nugget(10.0)
+    .nugget(1.0)
     .base_range(100.0)
     .total_sill(10.0)
     .build();

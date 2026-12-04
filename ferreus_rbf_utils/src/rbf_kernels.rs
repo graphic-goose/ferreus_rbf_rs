@@ -215,28 +215,28 @@ impl SpheroidalSpec for Order9 {
 pub struct SpheroidalRbfKernel<S: SpheroidalSpec> {
     // user inputs
     pub base_range: f64,
-    pub total_sill: f64,
+    pub partial_sill: f64,
 
     // derived (computed once)
     s2: f64,         // s^2
     ip2: f64,        // (inflexion_point)^2
-    near_slope: f64, // total_sill * linear_slope * s
-    far_coef: f64,   // total_sill * inv_y_intercept
+    near_slope: f64, // partial_sill * linear_slope * s
+    far_coef: f64,   // partial_sill * inv_y_intercept
     _spec: core::marker::PhantomData<S>,
 }
 
 impl<S: SpheroidalSpec> SpheroidalRbfKernel<S> {
     #[inline(always)]
-    pub fn new(base_range: f64, total_sill: f64) -> Self {
+    pub fn new(base_range: f64, partial_sill: f64) -> Self {
         let c = S::constants();
         let s = c.range_scaling / base_range;
         Self {
             base_range,
-            total_sill,
+            partial_sill,
             s2: s * s,
             ip2: c.inflexion_point * c.inflexion_point,
-            near_slope: total_sill * c.linear_slope * s,
-            far_coef: total_sill * c.inv_y_intercept,
+            near_slope: partial_sill * c.linear_slope * s,
+            far_coef: partial_sill * c.inv_y_intercept,
             _spec: PhantomData,
         }
     }
@@ -245,9 +245,9 @@ impl<S: SpheroidalSpec> SpheroidalRbfKernel<S> {
     pub fn eval_r2(&self, r2: f64) -> f64 {
         let sr2 = self.s2 * r2;
         if sr2 <= self.ip2 {
-            // near: total_sill - near_slope * r
+            // near: partial_sill - near_slope * r
             let r = r2.sqrt();
-            self.total_sill - self.near_slope * r
+            self.partial_sill - self.near_slope * r
         } else {
             // far: far_coef / (t^POW * sqrt(t)),  t = 1 + (s r)^2
             let t = 1.0 + sr2;
@@ -303,7 +303,7 @@ impl<S: SpheroidalSpec> KernelFunction for SpheroidalRbfKernel<S> {
 impl<S: SpheroidalSpec> KernelFromParams for SpheroidalRbfKernel<S> {
     #[inline(always)]
     fn from_params(p: &KernelParams) -> Self {
-        Self::new(p.base_range, p.total_sill)
+        Self::new(p.base_range, p.partial_sill)
     }
 }
 

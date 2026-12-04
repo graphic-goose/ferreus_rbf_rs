@@ -231,9 +231,32 @@ impl InterpolantSettings {
         InterpolantSettingsBuilder::new(kernel_type)
     }
 
+    /// Checks the settings are internally consistent.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.nugget < 0.0 {
+            return Err(format!("nugget must be >= 0 (got {})", self.nugget));
+        }
+        if matches!(self.kernel_type, RBFKernelType::Spheroidal) {
+            if self.base_range <= 0.0 {
+                return Err(format!("base_range must be > 0 (got {})", self.base_range));
+            }
+            if self.nugget >= self.total_sill {
+                return Err(format!(
+                    "nugget ({}) must be less than total_sill ({}) for spheroidal kernels",
+                    self.nugget, self.total_sill
+                ));
+            }
+        }
+        Ok(())
+    }
+
     // Sets the basis size of the problem based on the drift and dimensionality.
     #[doc(hidden)]
     pub fn set_basis_size(&mut self, dimensions: &usize) {
+        if let Err(e) = self.validate() {
+            panic!("Invalid interpolant settings: {e}");
+        }
+
         let poly_degree = match &self.drift {
             Drift::None => -1,
             Drift::Constant => 0,
@@ -300,7 +323,7 @@ impl From<InterpolantSettings> for KernelParams {
                 }
             },
             base_range: v.base_range,
-            total_sill: v.total_sill,
+            partial_sill: v.total_sill - v.nugget,
         }
     }
 }

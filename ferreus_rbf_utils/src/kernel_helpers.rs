@@ -26,13 +26,15 @@ pub struct KernelParams {
     /// Only used in spheroidal kernels.
     pub base_range: f64,
 
+    /// Defined as the total sill minus the nugget.
+    /// 
     /// Sets the overall strength of influence each point exerts. Higher values give
     /// points more weight and stronger local effects. Lower values yield smoother,
     /// less pronounced variation.
     ///
     /// Works in combination with base_range and the kernel degree.
     /// Only used in spheroidal kernels.
-    pub total_sill: f64,
+    pub partial_sill: f64,
 }
 
 impl KernelParams {
@@ -41,7 +43,7 @@ impl KernelParams {
         KernelParamsBuilder {
             kernel_type,
             base_range: 1.0,
-            total_sill: 1.0,
+            partial_sill: 1.0,
         }
     }
 }
@@ -51,7 +53,7 @@ impl KernelParams {
 pub struct KernelParamsBuilder {
     kernel_type: KernelType,
     base_range: f64,
-    total_sill: f64,
+    partial_sill: f64,
 }
 
 impl KernelParamsBuilder {
@@ -61,20 +63,20 @@ impl KernelParamsBuilder {
         self
     }
 
-    /// Sets the `total_sill` parameter on the builder.
-    pub fn total_sill(mut self, v: f64) -> Self {
-        self.total_sill = v;
+    /// Sets the `partial_sill` parameter on the builder.
+    pub fn partial_sill(mut self, v: f64) -> Self {
+        self.partial_sill = v;
         self
     }
 
     /// Finalises the builder into a [`KernelParams`] value.
     pub fn build(self) -> KernelParams {
         assert!(self.base_range > 0.0);
-        assert!(self.total_sill <= self.base_range);
+        assert!(self.partial_sill > 0.0);
         KernelParams {
             kernel_type: self.kernel_type,
             base_range: self.base_range,
-            total_sill: self.total_sill,
+            partial_sill: self.partial_sill,
         }
     }
 }
