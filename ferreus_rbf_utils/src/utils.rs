@@ -313,6 +313,31 @@ where
     a_matrix
 }
 
+/// Neumaier (improved Kahan-Babuska) compensated sum.
+#[derive(Clone, Copy, Default)]
+struct NeumaierSum {
+    sum: f64,
+    compensation: f64,
+}
+
+impl NeumaierSum {
+    #[inline(always)]
+    fn add(&mut self, term: f64) {
+        let total = self.sum + term;
+        self.compensation += if self.sum.abs() >= term.abs() {
+            (self.sum - total) + term
+        } else {
+            (term - total) + self.sum
+        };
+        self.sum = total;
+    }
+
+    #[inline(always)]
+    fn value(&self) -> f64 {
+        self.sum + self.compensation
+    }
+}
+
 /// Direct summation over parallel target chunks without a target-by-source matrix.
 fn evaluate_direct_typed<K: KernelFunction + KernelFromParams + Sync, const WITH_GRADS: bool>(
     target_points: MatRef<f64>,
@@ -343,12 +368,21 @@ fn evaluate_direct_typed<K: KernelFunction + KernelFromParams + Sync, const WITH
         WITH_GRADS.then(|| Mat::zeros(target_points.nrows(), weights.ncols() * dims));
     // Each worker owns disjoint output rows. Keep source sums sequential so the
     // result is independent of worker count, with no reductions or locks.
+    // Sums use Neumaier compensated summation: fitted weights of growing kernels
+    // are large and cancel, and a plain running sum over many sources loses
+    // accuracy far beyond the rounding of the individual terms.
+    let nrhs = weights.ncols();
     let evaluate_chunk = |target_points: MatRef<f64>,
                           mut values: MatMut<f64>,
                           mut gradients: Option<MatMut<f64>>| {
         let mut gradient = [0.0; 3];
+        let mut value_sums = vec![NeumaierSum::default(); nrhs];
+        let mut gradient_sums =
+            vec![NeumaierSum::default(); if WITH_GRADS { nrhs * dims } else { 0 }];
         for i in 0..target_points.nrows() {
             let target = target_points.row(i);
+            value_sums.fill(NeumaierSum::default());
+            gradient_sums.fill(NeumaierSum::default());
             for j in 0..source_points.nrows() {
                 let source = source_points.row(j);
                 let value = if WITH_GRADS {
@@ -358,14 +392,22 @@ fn evaluate_direct_typed<K: KernelFunction + KernelFromParams + Sync, const WITH
                 } else {
                     kernel.evaluate(target, source)
                 };
-                for rhs in 0..weights.ncols() {
+                for rhs in 0..nrhs {
                     let weight = weights[(j, rhs)];
-                    values[(i, rhs)] += weight * value;
-                    if let Some(grads) = gradients.as_mut() {
+                    value_sums[rhs].add(weight * value);
+                    if WITH_GRADS {
                         for d in 0..dims {
-                            grads[(i, rhs * dims + d)] += weight * gradient[d];
+                            gradient_sums[rhs * dims + d].add(weight * gradient[d]);
                         }
                     }
+                }
+            }
+            for rhs in 0..nrhs {
+                values[(i, rhs)] = value_sums[rhs].value();
+            }
+            if let Some(grads) = gradients.as_mut() {
+                for (k, sum) in gradient_sums.iter().enumerate() {
+                    grads[(i, k)] = sum.value();
                 }
             }
         }
@@ -488,14 +530,14 @@ macro_rules! for_each_kernel {
             /// instantiating the appropriate typed tree for `kernel_type`.
             pub fn new(
                 source_points: Arc<Mat<f64>>,
-                interpolation_order: usize,
+                accuracy: f64,
                 kernel_params: KernelParams,
                 sparse: bool,
                 extents: Option<Vec<f64>>,
                 params: Option<FmmParams>,
             ) -> Self {
                 Self::new_with_targets(
-                    source_points, interpolation_order, kernel_params,
+                    source_points, accuracy, kernel_params,
                    sparse, extents, params, None
                 )
             }
@@ -507,7 +549,7 @@ macro_rules! for_each_kernel {
             #[inline]
             pub fn new_with_targets(
                 source_points: Arc<Mat<f64>>,
-                interpolation_order: usize,
+                accuracy: f64,
                 kernel_params: KernelParams,
                 sparse: bool,
                 extents: Option<Vec<f64>>,
@@ -523,7 +565,7 @@ macro_rules! for_each_kernel {
                             let k: $Kty = <$Kty as KernelFromParams>::from_params(&kernel_params);
                             let tree = TypedFmmTree::new_with_targets(
                                 source_points,
-                                interpolation_order,
+                                accuracy,
                                 k,
                                 sparse,
                                 extents,
@@ -533,6 +575,47 @@ macro_rules! for_each_kernel {
                             FmmTree::$V(tree)
                         }
                     ),*
+                }
+            }
+
+            /// Returns the interpolation order that [`FmmTree::new`] chooses for `accuracy`.
+            pub fn interpolation_order_for_accuracy(
+                kernel_params: KernelParams,
+                accuracy: f64,
+                extents: &[f64],
+            ) -> usize {
+                match kernel_params.kernel_type {
+                    $(
+                        KernelType::$V => {
+                            let k: $Kty = <$Kty as KernelFromParams>::from_params(&kernel_params);
+                            ferreus_bbfmm::interpolation_order_for_accuracy(&k, accuracy, extents)
+                        }
+                    ),*
+                }
+            }
+
+            /// Far-field kernel approximation error at `order`, see
+            /// [`ferreus_bbfmm::interpolation_error_for_order`].
+            pub fn interpolation_error_for_order(
+                kernel_params: KernelParams,
+                order: usize,
+                extents: &[f64],
+            ) -> f64 {
+                match kernel_params.kernel_type {
+                    $(
+                        KernelType::$V => {
+                            let k: $Kty = <$Kty as KernelFromParams>::from_params(&kernel_params);
+                            ferreus_bbfmm::interpolation_error_for_order(&k, order, extents)
+                        }
+                    ),*
+                }
+            }
+
+            /// Leaf membership of the source points, see
+            /// [`ferreus_bbfmm::FmmTree::source_leaf_labels`].
+            pub fn source_leaf_labels(&self) -> Vec<usize> {
+                match self {
+                    $( Self::$V(t) => t.source_leaf_labels(), )*
                 }
             }
 
@@ -752,4 +835,18 @@ for_each_kernel! {
         (OneOverR2,          crate::kernels::OneOverR2Kernel),
         (OneOverR4,          crate::kernels::OneOverR4Kernel),
     ]
+}
+
+#[cfg(test)]
+mod neumaier_tests {
+    use super::NeumaierSum;
+
+    #[test]
+    fn recovers_terms_lost_to_cancellation() {
+        let mut sum = NeumaierSum::default();
+        for term in [1e16, 1.0, -1e16, 1.0] {
+            sum.add(term);
+        }
+        assert_eq!(sum.value(), 2.0);
+    }
 }

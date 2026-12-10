@@ -13,7 +13,7 @@ use crate::{
     config::{Params, Solvers},
     domain::Domain,
     global_trend::{GlobalTrend, GlobalTrendTransform},
-    interpolant_config::InterpolantSettings,
+    interpolant_config::{FittingAccuracyType, InterpolantSettings},
     isosurfacing::{self, Mesh},
     iterative_solvers, polynomials,
     preconditioning::{domain_decomposition::DDMTree, schwarz},
@@ -24,7 +24,6 @@ use faer::{Mat, MatRef, Row, concat, mat::AsMatRef};
 use ferreus_bbfmm::{EvaluationTargets, FmmError, TargetGrid};
 use ferreus_rbf_utils::{self, FmmTree, KernelParams};
 use ferreus_rmt::{BoundaryClosure, ClusterMethod};
-use roots;
 use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
@@ -316,6 +315,12 @@ pub struct RBFInterpolator {
     /// Optional global trend transform (anisotropy / rotation).
     global_trend: Option<GlobalTrendTransform>,
 
+    /// Interpolation order measured for the fitting FMM, which evaluators reuse unless
+    /// [`FmmParams::accuracy`](crate::config::FmmParams::accuracy) is set. `None` when no
+    /// order was measured (explicit accuracy, a direct solve, or a model saved without it).
+    #[serde(default)]
+    fitted_interpolation_order: Option<usize>,
+
     /// Optional callback for reporting solver progress.
     /// Skipped during serialization.
     #[serde(skip, default)]
@@ -404,6 +409,7 @@ impl RBFInterpolator {
             evaluator: None,
             evaluation_extents: None,
             global_trend: global_trend_transform,
+            fitted_interpolation_order: None,
             progress_callback: progress_callback,
         };
 
@@ -478,20 +484,30 @@ impl RBFInterpolator {
         } else {
             let sparse_tree = true;
 
-            let fmm_tree = FmmTree::new(
-                self.points.clone(),
-                self.params.fmm_params.interpolation_order.clone(),
-                (*self.interpolant_settings).into(),
-                sparse_tree,
-                None,
-                Some(
-                    self.params
-                        .fmm_params
-                        .to_bbfmm_params(self.points.ncols(), true),
-                ),
-            );
+            let accuracy = self.fmm_accuracy();
+            let kernel_params: KernelParams = (*self.interpolant_settings).into();
+            let extents = ferreus_rbf_utils::get_pointarray_extents(self.points.as_mat_ref());
 
-            let fmm_tree = Mutex::new(fmm_tree);
+            // The order is needed up front to size the leaves for fitting. Unless the FMM
+            // accuracy is set explicitly, it is a first guess that is checked below against
+            // the measured error of the matvec.
+            let initial_order =
+                FmmTree::interpolation_order_for_accuracy(kernel_params, accuracy, &extents);
+
+            let points = self.points.clone();
+            let fmm_params = self.params.fmm_params;
+            let build_tree = |order: usize| {
+                FmmTree::new(
+                    points.clone(),
+                    accuracy,
+                    kernel_params,
+                    sparse_tree,
+                    None,
+                    Some(fmm_params.to_bbfmm_params(points.ncols(), Some(order))),
+                )
+            };
+
+            let fmm_tree = Mutex::new(build_tree(initial_order));
 
             let mut monomial_matrix: Option<Mat<f64>> = None;
             let mut orthonormal_poly: Option<Mat<f64>> = None;
@@ -552,6 +568,51 @@ impl RBFInterpolator {
             let n = num_points;
             let m = self.interpolant_settings.basis_size;
 
+            let select_order = self.params.fmm_params.accuracy.is_none();
+            let seed_fgmres = self.params.solver_type == Solvers::FGMRES;
+
+            // Starting weights for each right-hand side: one preconditioner application, the
+            // first direction FGMRES would take from a zero initial guess, and their product
+            // with the system matrix. They measure the matvec error for choosing the order,
+            // then seed FGMRES so that neither is computed twice.
+            let (starting_weights, mut starting_products) = if select_order || seed_fgmres {
+                let weights: Vec<Mat<f64>> = (0..num_val_cols)
+                    .map(|col| precon(rhs.submatrix(0, col, rhs.nrows(), 1)))
+                    .collect();
+                let products = weights.iter().map(|w| matvec(w.as_ref())).collect();
+                (weights, products)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+
+            if select_order {
+                let selection = select_fitting_order(
+                    &iterative_solver,
+                    self.points.as_mat_ref(),
+                    kernel_params,
+                    self.params.direct_eval_batch_size,
+                    &starting_weights,
+                    starting_products,
+                    initial_order,
+                    self.fitting_tolerance() * FITTING_MATVEC_ERROR_FRACTION,
+                    &build_tree,
+                    &extents,
+                );
+                starting_products = selection.products;
+                self.fitted_interpolation_order = Some(selection.order);
+
+                if let Some(sink) = &self.progress_callback {
+                    sink.emit(ProgressMsg::Message {
+                        message: format!(
+                            "FMM interpolation order {} (sampled matvec error {:.2e}, target {:.2e})",
+                            selection.order,
+                            selection.error,
+                            self.fitting_tolerance() * FITTING_MATVEC_ERROR_FRACTION,
+                        ),
+                    });
+                }
+            }
+
             let mut point_coefficients = Mat::<f64>::zeros(n, num_val_cols);
             let mut poly_coefficients = match m != 0 {
                 true => Some(Mat::<f64>::zeros(m, num_val_cols)),
@@ -565,6 +626,8 @@ impl RBFInterpolator {
                         rhs.submatrix(0, col, rhs.nrows(), 1),
                         Some(&precon),
                         None,
+                        seed_fgmres
+                            .then(|| (starting_weights[col].as_ref(), starting_products[col].as_ref())),
                         20,
                         5,
                         &self.interpolant_settings.fitting_accuracy,
@@ -667,6 +730,7 @@ impl RBFInterpolator {
             evaluator: None,
             evaluation_extents: None,
             global_trend: None,
+            fitted_interpolation_order: None,
             progress_callback: None,
         };
 
@@ -679,6 +743,33 @@ impl RBFInterpolator {
         }
 
         interpolator
+    }
+
+    /// Internal: accuracy of the FMM far-field approximation.
+    ///
+    /// [`FmmParams::accuracy`](crate::config::FmmParams::accuracy) if set, otherwise the
+    /// fitting tolerance / 100, in the units of the data values. When fitting without an
+    /// explicit accuracy, this only sets the first guess of the order (see
+    /// `select_fitting_order`), and evaluators reuse the measured order.
+    fn fmm_accuracy(&self) -> f64 {
+        self.params
+            .fmm_params
+            .accuracy
+            .unwrap_or_else(|| self.fitting_tolerance() / 100.0)
+    }
+
+    /// Internal: the fitting tolerance in the units of the data values.
+    fn fitting_tolerance(&self) -> f64 {
+        let fitting_accuracy = self.interpolant_settings.fitting_accuracy;
+        match fitting_accuracy.tolerance_type {
+            FittingAccuracyType::Absolute => fitting_accuracy.tolerance,
+            // A relative tolerance is a fraction of the initial mismatch, the data values,
+            // so it is scaled by their root mean square.
+            FittingAccuracyType::Relative => {
+                let num_values = (self.point_values.nrows() * self.point_values.ncols()) as f64;
+                fitting_accuracy.tolerance * self.point_values.norm_l2() / num_values.sqrt()
+            }
+        }
     }
 
     #[doc(hidden)]
@@ -738,17 +829,20 @@ impl RBFInterpolator {
             target_points
         };
 
+        // Reuse the measured fitting order: choosing one from the accuracy alone can be far
+        // higher for a kernel with a kink, such as a range or a compact support.
+        let mut bbfmm_params = self.params.fmm_params.to_bbfmm_params(self.points.ncols(), None);
+        if self.params.fmm_params.accuracy.is_none() {
+            bbfmm_params.interpolation_order = self.fitted_interpolation_order;
+        }
+
         let tree = FmmTree::new_with_targets(
             points,
-            self.params.fmm_params.interpolation_order.clone(),
+            self.fmm_accuracy(),
             (*self.interpolant_settings).into(),
             sparse,
             evaluator_extents,
-            Some(
-                self.params
-                    .fmm_params
-                    .to_bbfmm_params(self.points.ncols(), false),
-            ),
+            Some(bbfmm_params),
             targets,
         );
 
@@ -2015,6 +2109,184 @@ pub(crate) fn fast_matrix_vector_product(
     result
 }
 
+/// Fraction of the fitting tolerance allowed for the measured error of the fitting matvec.
+const FITTING_MATVEC_ERROR_FRACTION: f64 = 0.1;
+
+/// Number of rows at which the error of the fitting matvec is measured.
+const FITTING_ORDER_SAMPLES: usize = 300;
+
+/// Range of interpolation orders considered when choosing the fitting order, matching
+/// the range `ferreus_bbfmm` chooses from.
+const FITTING_ORDERS: std::ops::RangeInclusive<usize> = 2..=16;
+
+/// Smallest drop in order, from one that already meets the target, worth rebuilding the
+/// tree for: one order saves little per matvec and costs a rebuild and another matvec.
+const MIN_FITTING_ORDER_DROP: usize = 2;
+
+/// Outcome of [`select_fitting_order`].
+struct FittingOrderSelection {
+    /// Interpolation order of the tree left in the solver.
+    order: usize,
+    /// Largest sampled error of that tree's matvec on the starting weights.
+    error: f64,
+    /// Products of the starting weights with that tree's system matrix.
+    products: Vec<Mat<f64>>,
+}
+
+/// Chooses the interpolation order of the fitting FMM from its measured error, and leaves
+/// a tree of that order in `solver`.
+///
+/// The matvec on the starting weights (one preconditioner application to each right-hand
+/// side) is compared with direct, compensated sums at a sample of rows. Its error tracks
+/// the error on the converged weights closely, because the starting weights are the first
+/// FGMRES direction and dominate the solution. The kernel's interpolation error,
+/// [`FmmTree::interpolation_error_for_order`], predicts how the measured error changes with
+/// the order, which gives the lowest order expected to meet `target`. A higher order is
+/// built and measured, and kept only if it meets `target` or at least halves the error. A
+/// lower order is tried only when the first tree already meets `target` and it is at
+/// least [`MIN_FITTING_ORDER_DROP`] lower, and it is kept only if it meets `target` as
+/// well. While the error is still above `target`, the order is raised one step at a time
+/// as long as each step at least halves it: a kernel with a kink, such as a range or a
+/// compact support, stops improving with the order.
+#[allow(clippy::too_many_arguments)]
+fn select_fitting_order(
+    solver: &IterativeSolver,
+    points: MatRef<f64>,
+    kernel_params: KernelParams,
+    batch_size: usize,
+    starting_weights: &[Mat<f64>],
+    starting_products: Vec<Mat<f64>>,
+    initial_order: usize,
+    target: f64,
+    build_tree: &dyn Fn(usize) -> FmmTree,
+    extents: &[f64],
+) -> FittingOrderSelection {
+    let num_points = points.nrows();
+    let basis_size = solver.interpolant_settings.basis_size;
+    let nugget = solver.interpolant_settings.nugget;
+
+    let num_samples = FITTING_ORDER_SAMPLES.min(num_points);
+    let rows: Vec<usize> = (0..num_samples)
+        .map(|k| k * num_points / num_samples)
+        .collect();
+    let sample_points = ferreus_rbf_utils::select_mat_rows(points, &rows);
+
+    // The exact system matrix rows at the samples, applied to each starting weight vector.
+    let exact: Vec<Vec<f64>> = starting_weights
+        .iter()
+        .map(|weights| {
+            let (kernel_sums, _) = ferreus_rbf_utils::evaluate_direct(
+                sample_points.as_ref(),
+                points,
+                weights.subrows(0, num_points),
+                &kernel_params,
+                false,
+                batch_size,
+            )
+            .unwrap_or_else(panic_on_fmm_error);
+
+            rows.iter()
+                .enumerate()
+                .map(|(k, &row)| {
+                    let mut value = kernel_sums[(k, 0)] + weights[(row, 0)] * nugget;
+                    if let Some(monomials) = &solver.monomial_matrix {
+                        value += monomials.row(row) * weights.subrows(num_points, basis_size).col(0);
+                    }
+                    value
+                })
+                .collect()
+        })
+        .collect();
+
+    let measure = |products: &[Mat<f64>]| -> f64 {
+        products
+            .iter()
+            .zip(&exact)
+            .flat_map(|(product, exact)| {
+                rows.iter()
+                    .zip(exact)
+                    .map(move |(&row, value)| (product[(row, 0)] - value).abs())
+            })
+            .fold(0.0, f64::max)
+    };
+
+    let rebuild = |order: usize| -> (FmmTree, Vec<Mat<f64>>) {
+        let previous = std::mem::replace(&mut *solver.fmm_tree.lock().unwrap(), build_tree(order));
+        let products = starting_weights
+            .iter()
+            .map(|weights| solver.matvec(weights.as_ref()))
+            .collect();
+        (previous, products)
+    };
+
+    // Builds and measures a higher order, and keeps it only if it meets `target` or at
+    // least halves the error; otherwise the previous tree is restored. A kernel with a
+    // kink, such as a range or a compact support, stops improving with the order, and
+    // rounding in the weights can set an error floor that a higher order does not lower.
+    let raise = |new_order: usize, order: &mut usize, products: &mut Vec<Mat<f64>>, error: &mut f64| {
+        let (previous_tree, new_products) = rebuild(new_order);
+        let new_error = measure(&new_products);
+        if new_error <= target || new_error <= 0.5 * *error {
+            *order = new_order;
+            *products = new_products;
+            *error = new_error;
+            true
+        } else {
+            *solver.fmm_tree.lock().unwrap() = previous_tree;
+            false
+        }
+    };
+
+    let mut order = initial_order;
+    let mut products = starting_products;
+    let mut error = measure(&products);
+
+    // Predict the order from the kernel's error ratio between orders.
+    let kernel_error = |order: usize| {
+        FmmTree::interpolation_error_for_order(kernel_params, order, extents)
+    };
+    let initial_kernel_error = kernel_error(initial_order);
+    if error.is_finite() && initial_kernel_error > 0.0 && initial_kernel_error.is_finite() {
+        let predicted = FITTING_ORDERS
+            .clone()
+            .find(|&p| error * kernel_error(p) / initial_kernel_error <= target)
+            .unwrap_or(*FITTING_ORDERS.end());
+
+        if predicted > order && !raise(predicted, &mut order, &mut products, &mut error) {
+            // The higher order did not help: the error is not set by the order.
+            return FittingOrderSelection {
+                order,
+                error,
+                products,
+            };
+        } else if error <= target && predicted + MIN_FITTING_ORDER_DROP <= order {
+            // The current tree already meets the target, so a lower order is only worth a
+            // rebuild when it saves enough, and the current tree is kept if it falls short.
+            let (current_tree, new_products) = rebuild(predicted);
+            let new_error = measure(&new_products);
+            if new_error <= target {
+                order = predicted;
+                products = new_products;
+                error = new_error;
+            } else {
+                *solver.fmm_tree.lock().unwrap() = current_tree;
+            }
+        }
+    }
+
+    // Raise the order while the error is above the target and each step pays off.
+    while error > target
+        && order < *FITTING_ORDERS.end()
+        && raise(order + 1, &mut order, &mut products, &mut error)
+    {}
+
+    FittingOrderSelection {
+        order,
+        error,
+        products,
+    }
+}
+
 /// Estimate a duplicate cutoff distance for this kernel to keep the
 /// augmented QTAQ RBF system strictly positive definite.
 ///
@@ -2030,25 +2302,40 @@ fn duplicate_cutoff_distance(h_ref: f64, interpolant_settings: &InterpolantSetti
 
     let phi = |r: f64| ferreus_rbf_utils::kernel_phi(r, &kparams);
 
-    let f = 1.0;
-    let eps = f64::EPSILON;
-    let mut rtol = 1E-12;
-
     let phi0 = phi(0.0);
-    let phih = phi(h_ref);
-    let target = f * eps * (phih - phi0).abs();
+    let target = f64::EPSILON * (phi(h_ref) - phi0).abs();
 
-    let resid = |r| (phi(r) - phi0).abs() - target;
+    // True once the kernel separates a pair at distance t * h_ref from a coincident pair.
+    let distinguishable = |t: f64| (phi(t * h_ref) - phi0).abs() > target;
 
-    // If the reference point already meets the target, just return h_ref
-    if resid(h_ref) <= 0.0 {
+    if !(h_ref > 0.0) || !distinguishable(1.0) {
         return h_ref;
-    };
-
-    match roots::find_root_inverse_quadratic(0.0, h_ref, resid, &mut rtol) {
-        Ok(r) => r,
-        _ => h_ref,
     }
+
+    // Search in fractions of h_ref so the cutoff is independent of the units. Scan up
+    // in powers of two for the first distinguishable distance: taking the first crossing
+    // matters for kernels such as the thin plate spline, which return to zero at r = 1.
+    let mut hi = f64::MIN_POSITIVE;
+    while hi < 1.0 && !distinguishable(hi) {
+        hi *= 2.0;
+    }
+    let mut hi = hi.min(1.0);
+    let mut lo = hi * 0.5;
+    if distinguishable(lo) {
+        return 0.0;
+    }
+
+    // Bisect to a relative precision of about 1e-6.
+    for _ in 0..20 {
+        let mid = 0.5 * (lo + hi);
+        if distinguishable(mid) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+
+    lo * h_ref
 }
 
 /// Remove duplicate or near-duplicate points to ensure the QTAQ RBF systems
@@ -2275,5 +2562,48 @@ mod serialization_tests {
                 assert_eq!(loaded.point_values[(i, j)], rbfi.point_values[(i, j)]);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod duplicate_cutoff_tests {
+    use super::*;
+    use crate::interpolant_config::RBFKernelType;
+
+    fn cutoff(kernel: RBFKernelType, extent: f64) -> f64 {
+        let mut settings = InterpolantSettings::builder(kernel).build();
+        settings.set_basis_size(&3);
+        duplicate_cutoff_distance(extent, &settings)
+    }
+
+    #[test]
+    fn cutoff_is_positive_and_follows_kernel_growth() {
+        // |phi(r) - phi(0)| = eps * |phi(h) - phi(0)| gives r = h * eps^(1/k) for r^k.
+        for (kernel, degree) in [(RBFKernelType::Linear, 1.0), (RBFKernelType::Cubic, 3.0)] {
+            let expected = 1000.0 * f64::EPSILON.powf(1.0 / degree);
+            let got = cutoff(kernel, 1000.0);
+            assert!(got > 0.0, "{kernel:?}: cutoff is zero");
+            assert!((got / expected - 1.0).abs() < 1e-3, "{kernel:?}: {got} vs {expected}");
+        }
+    }
+
+    #[test]
+    fn cutoff_is_independent_of_units_for_homogeneous_kernels() {
+        for kernel in [RBFKernelType::Linear, RBFKernelType::Cubic] {
+            let metres = cutoff(kernel, 835.0);
+            let kilometres = cutoff(kernel, 0.835);
+            assert!(
+                (kilometres * 1000.0 / metres - 1.0).abs() < 1e-3,
+                "{kernel:?}: {metres} m vs {kilometres} km"
+            );
+        }
+    }
+
+    #[test]
+    fn thin_plate_cutoff_takes_the_first_crossing() {
+        // The thin plate spline returns to zero at r = 1, so the cutoff must stay
+        // well below 1 for a large extent.
+        let got = cutoff(RBFKernelType::ThinPlateSpline, 835.0);
+        assert!(got > 0.0 && got < 1e-3, "{got}");
     }
 }

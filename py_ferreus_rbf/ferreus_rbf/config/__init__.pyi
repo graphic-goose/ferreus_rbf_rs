@@ -17,7 +17,7 @@ from ferreus_rbf.interpolant_config import RBFKernelType
 class SizePolicy:
     """
     Controls whether a size is calculated automatically or provided by the user.
-    Auto calculates the size when the hierarchy or tree is built.
+    Auto calculates the size when the tree is built.
     Fixed(n) uses the provided positive value without adjusting it.
     """
     Auto: ClassVar["SizePolicy"]
@@ -77,8 +77,8 @@ class DDMParams:
 
     - `leaf_threshold`: `256`  
     - `overlap_knn`: `16`  
-    - `coarse_reduction_factor`: `128`  
-    - `coarse_threshold`: `SizePolicy.Auto`     
+    - `coarse_reduction_factor`: `10`  
+    - `coarse_threshold`: `2048`     
 
     Parameters
     ----------
@@ -88,17 +88,15 @@ class DDMParams:
         Number of nearest neighbours of each internal point to query to find overlapping points.
     coarse_reduction_factor : int
         Maximum reduction factor between consecutive levels of the domain decomposition hierarchy.
-    coarse_threshold : SizePolicy
-        Maximum number of points in the coarsest level.
-        Auto uses ceil(N / 32), clamped between 512 and 4096, after duplicate removal.
-        Fixed(n) uses the provided positive limit without adjusting it.
+    coarse_threshold : int
+        Maximum number of points in the coarsest level. Must be positive.
     """
     def __init__(
         self,
         leaf_threshold: int,
         overlap_knn: int,
         coarse_reduction_factor: int,
-        coarse_threshold: SizePolicy,
+        coarse_threshold: int,
     ) -> None: ...
 
 class FmmParams:
@@ -116,46 +114,47 @@ class FmmParams:
     default values have been selected to provide a rubust balance between accuracy,
     memory usage, and computation time across a broad range of problems.
     
-    Increasing the interpolation order improves accuracy but also increases
-    computational cost. Orders that are too low may stall solver convergence.  
-
-    Default interpolation order:
-
-    - Linear and Spheroidal kernels -> `7`
-    - ThinPlateSpline kernel -> `9`
-    - WendlandsC2 kernel -> `9`
-    - Gaussian and Cubic2 kernels -> `10`
-    - Cubic kernel -> `11`  
+    The interpolation order is chosen to meet the requested accuracy, so a smaller
+    accuracy improves the approximation but also increases computational cost.
+    By default (`accuracy` is `None`) the order used for fitting is measured, not predicted:
+    the solver's first matrix-vector product is compared with direct sums at 300 sampled
+    points, and the order is the lowest expected to keep that error within the fitting
+    tolerance / 10. The order is then checked at that value and raised one step at a time
+    while each step at least halves the error. Evaluators reuse the fitted order; a model
+    without one (solved directly, or saved by an earlier version) evaluates with an accuracy
+    of the fitting tolerance / 100. Both are in the units of the data values (a relative tolerance is
+    scaled by the root mean square of the data values). Setting `accuracy` chooses the
+    order from the kernel's interpolation error alone, for fitting and evaluation; an
+    accuracy that is too loose may stall solver convergence.  
     
     Default values when [`FmmParams`][ferreus_rbf.config.FmmParams] isn't provided to [`RBFInterpolator`][ferreus_rbf.RBFInterpolator]: 
     
-    - `interpolation_order`: *kernel dependent*  
+    - `accuracy`: `None` (fitting order measured and reused for evaluation)  
     - `max_points_per_cell`: `SizePolicy.Auto`  
     - `compression_type`: [`FmmCompressionType.ACA`][ferreus_rbf.config.FmmCompressionType.ACA]  
-    - `epsilon`: `10^(-interpolation_order)`  
     - `eval_chunk_size`: `1024`  
 
     Parameters
     ----------
-    interpolation_order : int
-        Number of Chebyshev interpolation nodes per dimension.
+    accuracy : Optional[float]
+        Accuracy of the far-field approximation, from which the interpolation order is chosen.
+        `None` measures the order used for fitting (its sampled matvec error must be within
+        the fitting tolerance / 10) and evaluates with that order (an accuracy of the fitting
+        tolerance / 100 when no order was measured), both in the units of the data values.
     max_points_per_cell : SizePolicy
         Maximum number of points per cell before it is subdivided.
         For fitting, Auto uses max(256, the largest power of two <= interpolation_order^dimensions).
         For evaluation, Auto uses 256. Fixed(n) uses the provided positive limit for both.
     compression_type : FmmCompressionType
         What type of compression to apply to the M2L operators.
-    epsilon : float
-        Tolerance threshold for M2L compression.
     eval_chunk_size : int
         Number of target points to evaluate in each FMM chunk.
     """
     def __init__(
         self,
-        interpolation_order: int,
+        accuracy: Optional[float],
         max_points_per_cell: SizePolicy,
         compression_type: FmmCompressionType,
-        epsilon: float,
         eval_chunk_size: int,
     ) -> None: ...
 

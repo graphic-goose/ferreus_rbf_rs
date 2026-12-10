@@ -207,7 +207,7 @@ impl From<Solvers> for config::Solvers {
 }
 
 /// Controls whether a size is calculated automatically or provided by the user.
-/// Auto calculates the size when the hierarchy or tree is built.
+/// Auto calculates the size when the tree is built.
 /// Fixed(n) uses the provided positive value without adjusting it.
 #[pyclass(frozen, eq)]
 #[derive(Clone, Copy, PartialEq)]
@@ -246,9 +246,7 @@ impl SizePolicy {
     }
 }
 
-/// Maximum number of points in the coarsest level.
-/// Auto uses ceil(N / 32), clamped between 512 and 4096, after duplicate removal.
-/// Fixed(n) uses the provided positive limit without adjusting it.
+/// Parameters controlling the domain decomposition preconditioner.
 #[pyclass]
 #[derive(Clone)]
 pub struct DDMParams {
@@ -262,14 +260,19 @@ impl DDMParams {
         leaf_threshold: usize,
         overlap_knn: usize,
         coarse_reduction_factor: usize,
-        coarse_threshold: SizePolicy,
+        coarse_threshold: usize,
     ) -> PyResult<Self> {
+        if coarse_threshold == 0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "coarse_threshold must be positive",
+            ));
+        }
         Ok(Self {
             inner: config::DDMParams {
                 leaf_threshold,
                 overlap_knn,
                 coarse_reduction_factor,
-                coarse_threshold: coarse_threshold.inner,
+                coarse_threshold,
             },
         })
     }
@@ -305,20 +308,18 @@ pub struct FmmParams {
 #[pymethods]
 impl FmmParams {
     #[new]
-    #[pyo3(signature=(interpolation_order, max_points_per_cell, compression_type, epsilon, eval_chunk_size))]
+    #[pyo3(signature=(accuracy, max_points_per_cell, compression_type, eval_chunk_size))]
     fn new(
-        interpolation_order: usize,
+        accuracy: Option<f64>,
         max_points_per_cell: SizePolicy,
         compression_type: FmmCompressionType,
-        epsilon: f64,
         eval_chunk_size: usize,
     ) -> PyResult<Self> {
         Ok(Self {
             inner: config::FmmParams {
-                interpolation_order,
+                accuracy,
                 max_points_per_cell: max_points_per_cell.inner,
                 compression_type: compression_type.into(),
-                epsilon,
                 eval_chunk_size,
             },
         })

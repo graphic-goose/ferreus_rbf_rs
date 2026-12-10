@@ -12,10 +12,10 @@ num_points = 10000
 source_points = np.random.random((num_points, dim)) * 2 - 1
 weights = np.random.random((num_points, num_rhs))
 
-# Interpolation order defines the number of Chebyshev nodes in each dimension
-# used in the far-field approximation
-# A higher interpolation order is more accurate, but takes longer to compute
-interpolation_order = 7
+# Accuracy of the far-field approximation. The interpolation order (the number of
+# Chebyshev nodes in each dimension) is chosen to meet it
+# A smaller value is more accurate, but takes longer to compute
+accuracy = 1e-6
 
 # Need to store empty leaves for a general evaluator.
 sparse_tree = False
@@ -27,7 +27,7 @@ print(f"Grid shape: {grid.shape()}, target count: {grid.point_count()}")
 
 tree = FmmTree(
     source_points,
-    interpolation_order,
+    accuracy,
     kernel_params,
     sparse_tree,
     target_grid=grid,

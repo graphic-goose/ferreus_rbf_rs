@@ -14,7 +14,7 @@ use ferreus_bbfmm::{self, M2LCompressionType};
 use serde::{Deserialize, Serialize};
 
 /// Controls whether a size is calculated automatically or provided by the user.
-/// Auto calculates the size when the hierarchy or tree is built.
+/// Auto calculates the size when the tree is built.
 /// Fixed(n) uses the provided positive value without adjusting it.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Default)]
 pub enum SizePolicy {
@@ -69,8 +69,8 @@ impl<'de> Deserialize<'de> for SizePolicy {
 /// ### Default Values
 /// - `leaf_threshold`: `256`
 /// - `overlap_knn`: `16`
-/// - `coarse_reduction_factor`: `128`
-/// - `coarse_threshold`: [`SizePolicy::Auto`]
+/// - `coarse_reduction_factor`: `10`
+/// - `coarse_threshold`: `2048`
 #[derive(Clone, Copy, Debug)]
 pub struct DDMParams {
     /// Target maximum number of internal points within a leaf domain.
@@ -83,22 +83,8 @@ pub struct DDMParams {
     /// decomposition hierarchy.
     pub coarse_reduction_factor: usize,
 
-    /// Maximum number of points in the coarsest level.
-    /// Auto uses ceil(N / 32), clamped between 512 and 4096, after duplicate removal.
-    /// Fixed(n) uses the provided positive limit without adjusting it.
-    pub coarse_threshold: SizePolicy,
-}
-
-impl DDMParams {
-    pub(crate) fn resolved_coarse_threshold(&self, num_points: usize) -> usize {
-        match self.coarse_threshold {
-            SizePolicy::Auto => num_points.div_ceil(32).clamp(512, 4096),
-            SizePolicy::Fixed(n) => {
-                assert!(n > 0, "fixed coarse threshold must be positive");
-                n
-            }
-        }
-    }
+    /// Maximum number of points in the coarsest level. Must be positive.
+    pub coarse_threshold: usize,
 }
 
 impl Default for DDMParams {
@@ -106,8 +92,8 @@ impl Default for DDMParams {
         DDMParams {
             leaf_threshold: 256,
             overlap_knn: 16,
-            coarse_reduction_factor: 128,
-            coarse_threshold: SizePolicy::Auto,
+            coarse_reduction_factor: 10,
+            coarse_threshold: 2048,
         }
     }
 }
@@ -272,25 +258,14 @@ fn default_direct_eval_batch_size() -> usize {
     128
 }
 
-/// Returns the default FMM interpolation order for the given kernel type.
-///
-/// These defaults are based on empirical accuracy/performance trade-offs
-fn get_default_fmm_interpolation_order(kernel_type: RBFKernelType) -> usize {
-    match kernel_type {
-        RBFKernelType::ThinPlateSpline => 9,
-        RBFKernelType::WendlandsC2 => 9,
-        RBFKernelType::Gaussian => 10,
-        RBFKernelType::Cubic2 => 10,
-        RBFKernelType::Cubic => 11,
-        _ => 7,
-    }
-}
-
 #[doc = include_str!("../docs/fmm_params.md")]
 #[derive(Debug, Copy, Clone, Serialize, Deserialize)]
 pub struct FmmParams {
-    /// Number of Chebyshev interpolation nodes per dimension.
-    pub interpolation_order: usize,
+    /// Accuracy of the far-field approximation, from which the interpolation order is chosen.
+    /// `None` measures the order used for fitting (its sampled matvec error must be within
+    /// the fitting tolerance / 10) and evaluates with that order (an accuracy of the fitting
+    /// tolerance / 100 when no order was measured), both in the units of the data values.
+    pub accuracy: Option<f64>,
 
     /// Maximum number of points per cell before it is subdivided.
     /// For fitting, Auto uses max(256, the largest power of two <= interpolation_order^dimensions).
@@ -301,29 +276,26 @@ pub struct FmmParams {
     /// with truncated SVD.
     pub compression_type: FmmCompressionType,
 
-    /// Tolerance threshold for M2L compression.
-    pub epsilon: f64,
-
     /// Number of target points to evaluate in each FMM chunk.
     pub eval_chunk_size: usize,
 }
 
 impl FmmParams {
+    /// Converts to the backend parameters. `fitting_interpolation_order` is the order of a
+    /// tree built for fitting: it sizes the leaves and fixes the order. `None` (evaluation)
+    /// leaves the backend to choose the order from the accuracy.
     pub(crate) fn to_bbfmm_params(
         self,
         dimensions: usize,
-        fitting: bool,
+        fitting_interpolation_order: Option<usize>,
     ) -> ferreus_bbfmm::FmmParams {
-        let max_points_per_cell = match self.max_points_per_cell {
-            SizePolicy::Auto if fitting => {
-                let nodes = self
-                    .interpolation_order
-                    .saturating_pow(dimensions as u32)
-                    .max(1);
+        let max_points_per_cell = match (self.max_points_per_cell, fitting_interpolation_order) {
+            (SizePolicy::Auto, Some(interpolation_order)) => {
+                let nodes = interpolation_order.saturating_pow(dimensions as u32).max(1);
                 256.max(1usize << nodes.ilog2())
             }
-            SizePolicy::Auto => 256,
-            SizePolicy::Fixed(n) => {
+            (SizePolicy::Auto, None) => 256,
+            (SizePolicy::Fixed(n), _) => {
                 assert!(n > 0, "fixed leaf capacity must be positive");
                 n
             }
@@ -331,20 +303,18 @@ impl FmmParams {
         ferreus_bbfmm::FmmParams {
             max_points_per_cell,
             compression_type: self.compression_type.into(),
-            epsilon: self.epsilon,
             eval_chunk_size: self.eval_chunk_size,
+            interpolation_order: fitting_interpolation_order,
         }
     }
 
     /// Returns a new [`FmmParams`] populated with defaults appropriate for
     /// the given kernel type.
-    pub fn new_defaults(kernel_type: RBFKernelType) -> Self {
-        let default_interpolation_order = get_default_fmm_interpolation_order(kernel_type);
+    pub fn new_defaults(_kernel_type: RBFKernelType) -> Self {
         Self {
-            interpolation_order: default_interpolation_order,
+            accuracy: None,
             max_points_per_cell: SizePolicy::Auto,
             compression_type: FmmCompressionType::ACA,
-            epsilon: 10f64.powi(-(default_interpolation_order as i32)),
             eval_chunk_size: 1024,
         }
     }

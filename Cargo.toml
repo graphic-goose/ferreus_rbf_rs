@@ -12,4 +12,4 @@ members = [
 
 [workspace.dependencies]
 faer = "0.24.4"
-rayon = "1.11.0"
+rayon = "1.12.0"

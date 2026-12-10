@@ -244,9 +244,6 @@ class FmmParams:
     compression_type : M2LCompressionType
         The type of compression to apply to the M2L operators.
         When FmmParams is not provided the default value is ACA.
-    epsilon : float
-        Tolerance threshold for M2L compression.
-        When FmmParams is not provided the default value is 10^-interpolation_order
     eval_chunk_size : int
         Number of target points to evaluate in each chunk.
         When FmmParams is not provided the default value is 1024.
@@ -255,7 +252,6 @@ class FmmParams:
         self,
         max_points_per_cell: int,
         compression_type: M2LCompressionType,
-        epsilon: float,
         eval_chunk_size: int,
     ) -> None: ...
 
@@ -438,8 +434,9 @@ class FmmTree:
         Source point locations used to build the tree.
         Expected to be a numpy array with shape (N, D), where N is the number of points and D is 
         the dimensionality.
-    interpolation_order : int
-        Number of Chebyshev interpolation nodes per dimension.
+    accuracy : float
+        Accuracy of the far-field approximation. The interpolation order (the number of
+        Chebyshev nodes in each dimension) is chosen to meet it.
     kernel_params : KernelParams
         KernelParams that define the kernel function used for interaction computations.
     sparse : bool
@@ -457,7 +454,7 @@ class FmmTree:
     def __init__(
         self,
         source_points: npt.NDArray[np.float64],
-        interpolation_order: int,
+        accuracy: float,
         kernel_params: KernelParams,
         sparse: bool,
         *,

@@ -9,12 +9,14 @@
 /////////////////////////////////////////////////////////////////////////////////////////////
 
 use crate::{
-    EvaluationTargets, TargetGrid, chebyshev, linear_tree, morton, traits::KernelFunction, utils,
+    EvaluationTargets, TargetGrid, chebyshev, linear_tree, morton,
+    traits::{Homogeneity, KernelFunction},
+    utils,
 };
 use faer::mat::AsMatRef;
-use faer::{Mat, MatRef};
+use faer::{Mat, MatRef, Scale};
 use rayon::prelude::*;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Debug};
 use std::sync::Arc;
 
@@ -67,6 +69,42 @@ pub enum Dimensions {
     Three = 3,
 }
 
+/// Returns the interpolation order that [`FmmTree::new`] chooses for `accuracy`.
+///
+/// # Arguments
+/// * `kernel`: Kernel function used for evaluating interactions.
+/// * `accuracy`: Accuracy of the far-field approximation.
+/// * `extents`: Bounding box `[mins..., maxs...]` of the tree.
+pub fn interpolation_order_for_accuracy<K: KernelFunction + Sync>(
+    kernel: &K,
+    accuracy: f64,
+    extents: &[f64],
+) -> usize {
+    let (_, radius) = morton::calculate_tree_center_and_radius(&extents.to_vec());
+    chebyshev::interpolation_order_for_accuracy(kernel, accuracy, extents.len() / 2, radius)
+}
+
+/// Returns the maximum far-field approximation error of `kernel` at `order` for the
+/// closest well-separated cell pair, over the levels the order search checks.
+///
+/// Use ratios of this value at two orders to estimate how a measured evaluation error
+/// changes with the order; the value itself bounds the kernel error, not the error of a
+/// weighted sum.
+///
+/// # Arguments
+/// * `kernel`: Kernel function used for evaluating interactions.
+/// * `order`: Interpolation order (number of Chebyshev nodes per dimension).
+/// * `extents`: Bounding box `[mins..., maxs...]` of the tree.
+pub fn interpolation_error_for_order<K: KernelFunction + Sync>(
+    kernel: &K,
+    order: usize,
+    extents: &[f64],
+) -> f64 {
+    let (_, radius) = morton::calculate_tree_center_and_radius(&extents.to_vec());
+    chebyshev::interpolation_error_for_order(kernel, order, extents.len() / 2, radius)
+}
+
+
 /// Supported M2L operator compression methods.
 #[derive(Debug, Copy, Clone)]
 pub enum M2LCompressionType {
@@ -93,22 +131,23 @@ pub struct FmmParams {
     /// When FmmParams is not provided the default value is ACA.
     pub compression_type: M2LCompressionType,
 
-    /// Tolerance threshold for M2L compression.
-    /// When FmmParams is not provided the default value is 10^-interpolation_order
-    pub epsilon: f64,
-
     /// Number of target points to evaluate in each chunk.
     /// When FmmParams is not provided the default value is 1024.
     pub eval_chunk_size: usize,
+
+    /// Interpolation order (Chebyshev nodes per dimension) to use instead of the one
+    /// chosen from the accuracy. When FmmParams is not provided the default value is
+    /// `None`, which chooses the order from the accuracy.
+    pub interpolation_order: Option<usize>,
 }
 
 impl FmmParams {
-    pub fn new_defaults(interpolation_order: usize) -> Self {
+    pub fn new_defaults() -> Self {
         Self {
             max_points_per_cell: 256,
             compression_type: M2LCompressionType::ACA,
-            epsilon: 10f64.powi(-(interpolation_order as i32)),
             eval_chunk_size: 1024,
+            interpolation_order: None,
         }
     }
 }
@@ -182,6 +221,16 @@ pub struct TreeLists {
     /// Morton code.
     pub v_lists: HashMap<u64, Vec<u64>>,
 
+    /// For a piecewise kernel, mapping from each leaf cell to the source leaf cells whose
+    /// points get the kernel's correction summed directly (P2P), sorted by Morton code:
+    /// descendants of a v_list pair that the kernel's breakpoint cuts which are still cut.
+    pub s_lists: HashMap<u64, Vec<u64>>,
+
+    /// For a piecewise kernel, mapping from each cell to the source cells that lie wholly
+    /// within the kernel's breakpoint of it and whose correction is translated with an
+    /// operator (M2L), sorted by Morton code. The two cells may be on different levels.
+    pub c_lists: HashMap<u64, Vec<u64>>,
+
     /// Maps tree level to Morton codes at that level.
     pub level_cells_map: HashMap<u64, Vec<u64>>,
 
@@ -222,6 +271,10 @@ pub struct PrecomputeOperators {
     /// Right factors from SVD compression of M2L interaction matrices, indexed by level and source/target offsets.
     pub vt: HashMap<usize, HashMap<usize, Mat<f64>>>,
 
+    /// Left and right factors of the operators of a piecewise kernel's correction, for
+    /// the c_lists. An operator that is negligible is not stored.
+    pub correction_operators: HashMap<chebyshev::CorrectionKey, (Mat<f64>, Mat<f64>)>,
+
     /// Permutation indices applied during M2L reordering.
     pub permutation_indices: Vec<Vec<usize>>,
 
@@ -233,6 +286,43 @@ pub struct PrecomputeOperators {
 
     /// Lookup indices that map M2L vector to reference vector.
     pub reference_vector_lookups: Vec<usize>,
+
+    /// For a homogeneous kernel, how the operators of the reference level in `u` and `vt`
+    /// are scaled to the other levels. `None` when every level has its own operators.
+    pub m2l_scaling: Option<M2LScaling>,
+}
+
+/// Scaling of the M2L operators of a homogeneous kernel between tree levels.
+///
+/// A cell at `level` is `λ = 2^(reference_level - level)` times the size of a cell at the
+/// reference level, so its operator is `λ^k K_ref`, plus `λ^k ln(λ) R` for a
+/// log-homogeneous kernel, where `R` is the `r^k` operator. The factors of `R` are stored
+/// after those of `K_ref`: `u = [U | U_R]` and `vt = [Vt ; Vt_R]`.
+#[derive(Debug)]
+pub struct M2LScaling {
+    /// How the kernel scales with distance.
+    pub homogeneity: Homogeneity,
+
+    /// The level whose operators are stored.
+    pub reference_level: usize,
+
+    /// Rank of the `r^k` factors appended to each reference vector's operator, for a
+    /// log-homogeneous kernel. Empty for a homogeneous kernel.
+    pub log_ranks: HashMap<usize, usize>,
+}
+
+impl M2LScaling {
+    /// Factors `(λ^k, λ^k ln λ)` that map the reference operators to `level`.
+    pub fn factors(&self, level: usize) -> (f64, f64) {
+        let lambda = 2f64.powi(self.reference_level as i32 - level as i32);
+        match self.homogeneity {
+            Homogeneity::Homogeneous { degree } => (lambda.powi(degree), 0.0),
+            Homogeneity::LogHomogeneous { degree } => {
+                let scale = lambda.powi(degree);
+                (scale, scale * lambda.ln())
+            }
+        }
+    }
 }
 
 /// A Fast Multipole Method (FMM) tree that organises source points into a hierarchical spatial
@@ -250,7 +340,7 @@ pub struct FmmTree<K: KernelFunction> {
     /// with shape (N, D), where N is the number of points and D is the dimensionality.
     pub source_points: Arc<Mat<f64>>,
 
-    /// Number of Chebyshev interpolation nodes per dimension.
+    /// Number of Chebyshev interpolation nodes per dimension, chosen from the accuracy.
     interpolation_order: usize,
 
     /// The kernel function used for interaction computations.
@@ -298,9 +388,6 @@ pub struct FmmTree<K: KernelFunction> {
 
     /// Chunk size for evaluating batches of target points during leaf pass.
     eval_chunk_size: usize,
-
-    /// Tolerance for compression of M2L operators.
-    epsilon: f64,
 }
 
 impl<K: KernelFunction + Send + Sync> FmmTree<K> {
@@ -308,7 +395,7 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
     ///
     /// # Arguments
     /// * `source_points`: Arc wrapped input matrix of shape (N, D), where N is the number of points, D is the dimensionality.
-    /// * `interpolation_order`: Number of Chebyshev nodes per dimension.
+    /// * `accuracy`: Accuracy of the far-field approximation.
     /// * `kernel_function`: Kernel function used for evaluating interactions.
     ///    Must implement [`KernelFunction`]
     /// * `sparse`: If `true`, constructs a sparse tree that omits empty leaves.
@@ -319,7 +406,7 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
     /// * A fully initialised [`FmmTree`] with all data structures allocated and tree built.    
     pub fn new(
         source_points: Arc<Mat<f64>>,
-        interpolation_order: usize,
+        accuracy: f64,
         kernel: K,
         sparse: bool,
         extents: Option<Vec<f64>>,
@@ -327,7 +414,7 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
     ) -> Self {
         Self::new_with_targets(
             source_points,
-            interpolation_order,
+            accuracy,
             kernel,
             sparse,
             extents,
@@ -339,7 +426,7 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
     ///
     /// # Arguments
     /// * `source_points`: Arc wrapped input matrix of shape (N, D), where N is the number of points, D is the dimensionality.
-    /// * `interpolation_order`: Number of Chebyshev nodes per dimension.
+    /// * `accuracy`: Accuracy of the far-field approximation.
     /// * `kernel_function`: Kernel function used for evaluating interactions.
     ///    Must implement [`KernelFunction`]
     /// * `sparse`: If `true`, constructs a sparse tree that omits empty leaves.
@@ -351,7 +438,7 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
     /// * A fully initialised [`FmmTree`] with all data structures allocated and tree built.
     pub fn new_with_targets(
         source_points: Arc<Mat<f64>>,
-        interpolation_order: usize,
+        accuracy: f64,
         kernel: K,
         sparse: bool,
         extents: Option<Vec<f64>>,
@@ -365,7 +452,7 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
 
         let fmm_params = match params.is_some() {
             true => params.unwrap(),
-            false => FmmParams::new_defaults(interpolation_order),
+            false => FmmParams::new_defaults(),
         };
 
         let dim = tree_extents.len() / 2;
@@ -379,12 +466,24 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
 
         let (center, radius) = morton::calculate_tree_center_and_radius(&tree_extents);
 
+        // Choose the interpolation order from the requested accuracy (unless it is given)
+        // before building the tree, so that it can be used to refine the tree.
+        let interpolation_order = match fmm_params.interpolation_order {
+            Some(order) => {
+                assert!(order >= 1, "interpolation order must be positive");
+                order
+            }
+            None => chebyshev::interpolation_order_for_accuracy(&kernel, accuracy, dim, radius),
+        };
+
         let tree_lists = TreeLists {
             tree: HashSet::default(),
             leaves: HashSet::default(),
             children: HashMap::default(),
             u_lists: HashMap::default(),
             v_lists: HashMap::default(),
+            s_lists: HashMap::default(),
+            c_lists: HashMap::default(),
             level_cells_map: HashMap::default(),
             key_to_index_map: HashMap::default(),
             source_key_to_index_map: HashMap::default(),
@@ -398,10 +497,12 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
             m2m_transfer_operators: Mat::new(),
             u: HashMap::default(),
             vt: HashMap::default(),
+            correction_operators: HashMap::default(),
             permutation_indices: Vec::default(),
             inverse_permutations: Vec::default(),
             permutation_lookups: Vec::default(),
             reference_vector_lookups: Vec::default(),
+            m2l_scaling: None,
         };
 
         let mut tree = Self {
@@ -421,7 +522,6 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
             sparse_tree: sparse,
             compression_type: fmm_params.compression_type,
             eval_chunk_size: fmm_params.eval_chunk_size,
-            epsilon: fmm_params.epsilon,
         };
 
         tree.build_tree(targets);
@@ -430,6 +530,8 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
     }
 
     fn build_tree(&mut self, targets: Option<EvaluationTargets<'_>>) {
+        let breakpoint = K::PIECEWISE.then(|| self.kernel.breakpoint());
+
         self.tree_lists = linear_tree::build_tree(
             self.source_points.as_mat_ref(),
             &self.center,
@@ -440,7 +542,17 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
             self.dimensions,
             self.interpolation_order,
             targets,
+            breakpoint,
         );
+
+        // The distinct operators that the c_lists of a piecewise kernel use.
+        let mut correction_keys = BTreeSet::new();
+        for (&key, c_list) in &self.tree_lists.c_lists {
+            for &source in c_list {
+                correction_keys.insert(self.correction_key(key, source).0);
+            }
+        }
+        let correction_keys: Vec<chebyshev::CorrectionKey> = correction_keys.into_iter().collect();
 
         self.precompute_operators = chebyshev::precompute_approximation_operators(
             self.interpolation_order,
@@ -449,8 +561,42 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
             self.depth,
             &self.kernel,
             &self.compression_type,
-            self.epsilon,
+            breakpoint,
+            &correction_keys,
         );
+    }
+
+    /// The key of the correction operator from a source cell to a target cell, and the
+    /// index of the permutation that maps the pair onto the operator's reference vector.
+    fn correction_key(&self, key: u64, source: u64) -> (chebyshev::CorrectionKey, usize) {
+        let (center, length) =
+            morton::get_center_length(key, &self.center, self.radius, &self.dimensions);
+        let (source_center, source_length) =
+            morton::get_center_length(source, &self.center, self.radius, &self.dimensions);
+
+        chebyshev::correction_key(
+            (&center, length, morton::get_level(key)),
+            (&source_center, source_length, morton::get_level(source)),
+        )
+    }
+
+    /// The interpolation order chosen from the requested accuracy.
+    pub fn interpolation_order(&self) -> usize {
+        self.interpolation_order
+    }
+
+    /// Leaf membership of the source points: entry `i` labels the leaf containing source
+    /// point `i`, with leaves numbered in increasing Morton order.
+    pub fn source_leaf_labels(&self) -> Vec<usize> {
+        let mut leaves: Vec<&u64> = self.tree_lists.leaf_source_indices.keys().collect();
+        leaves.sort_unstable();
+        let mut labels = vec![usize::MAX; self.source_points.nrows()];
+        for (label, leaf) in leaves.into_iter().enumerate() {
+            for &index in &self.tree_lists.leaf_source_indices[leaf] {
+                labels[index] = label;
+            }
+        }
+        labels
     }
 
     /// Performs an upward pass of the tree to set the multipole coefficients.
@@ -896,6 +1042,19 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
             return Err(FmmError::KernelDoesNotSupportGradients);
         }
 
+        if K::PIECEWISE
+            && self
+                .kernel
+                .evaluate_correction_value_gradient(
+                    target,
+                    self.source_points.row(0),
+                    &mut gradient_buffer[..dims],
+                )
+                .is_none()
+        {
+            return Err(FmmError::KernelDoesNotSupportGradients);
+        }
+
         Ok(())
     }
 
@@ -1044,7 +1203,8 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
     }
 
     /// Performs a downward pass down the tree to populate local coefficients:
-    /// * `M2L`: Low-rank interactions between non-adjacent same level cells.
+    /// * `M2L`: Low-rank interactions between non-adjacent same level cells, and for a
+    ///   piecewise kernel the corrections of the c_lists.
     /// * `L2L`: Propogate local coefficients from parent to children.
     fn downward_pass(&mut self, cells_with_targets: &HashSet<u64>) {
         let local_coefficients_ref = &self.local_coefficients;
@@ -1066,6 +1226,17 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
                                 *key,
                                 level,
                                 &v_list,
+                                &local_coefficients_ref,
+                                &cell_column_index,
+                            );
+                        }
+                    }
+
+                    if K::PIECEWISE {
+                        if let Some(c_list) = self.tree_lists.c_lists.get(&key) {
+                            self.correction_multipole_to_local(
+                                *key,
+                                &c_list,
                                 &local_coefficients_ref,
                                 &cell_column_index,
                             );
@@ -1137,99 +1308,185 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
             unique_reference_vectors
                 .entry(wanted_reference_vector)
                 .or_insert(Vec::new())
-                .push((v_cell.clone(), wanted_m2l_vector));
+                .push((
+                    v_cell.clone(),
+                    self.precompute_operators.permutation_lookups[wanted_m2l_vector],
+                ));
         });
 
-        // For each unique reference vector:
-        //  1) Permute the multipole coefficients for each v-cell to align with the reference vector
-        //  2) Perform matrix-matrix multiplication
-        //  3) Permute back to the original order
+        // Homogeneous kernels store the operators of one level only.
+        let scaling = self.precompute_operators.m2l_scaling.as_ref();
+        let operator_level = scaling.map_or(level as usize, |scaling| scaling.reference_level);
+
         unique_reference_vectors
             .iter()
             .for_each(|(reference_cell, v)| {
-                for j in 0..self.nrhs {
-                    let mut permuted_multipole_coefficients =
-                        Mat::<f64>::zeros(v.len(), self.precompute_operators.num_nodes_nd);
+                let u_lookup_values = self
+                    .precompute_operators
+                    .u
+                    .get(&operator_level)
+                    .unwrap()
+                    .get(&reference_cell)
+                    .unwrap();
 
-                    v.iter().enumerate().for_each(|(row_idx, v_cell)| {
-                        let permutation_index =
-                            self.precompute_operators.permutation_lookups[v_cell.1];
-
-                        let perm_indices =
-                            &self.precompute_operators.permutation_indices[permutation_index];
-
-                        let v_cell_column_index = self
-                            .tree_lists
-                            .source_key_to_index_map
-                            .get(&v_cell.0)
+                let vt_lookup_values = match self.compression_type {
+                    M2LCompressionType::ACA | M2LCompressionType::SVD => Some(
+                        self.precompute_operators
+                            .vt
+                            .get(&operator_level)
                             .unwrap()
-                            + j * self.tree_lists.source_key_to_index_map.len();
+                            .get(&reference_cell)
+                            .unwrap(),
+                    ),
+                    M2LCompressionType::None => None,
+                };
 
-                        let v_cell_multipole_coefficients =
-                            self.multipole_coefficients.col(v_cell_column_index);
+                let scaling = scaling.map(|scaling| {
+                    let (scale, log_scale) = scaling.factors(level as usize);
+                    let log_rank = scaling.log_ranks.get(reference_cell).copied().unwrap_or(0);
+                    (scale, log_scale, log_rank)
+                });
 
-                        perm_indices
-                            .iter()
-                            .enumerate()
-                            .for_each(|(col_idx, perm_idx)| {
-                                permuted_multipole_coefficients[(row_idx, col_idx)] =
-                                    v_cell_multipole_coefficients[*perm_idx].clone();
-                            });
+                self.apply_m2l_operator(
+                    u_lookup_values,
+                    vt_lookup_values,
+                    scaling,
+                    v,
+                    local_coefficients_ref,
+                    cell_column_index,
+                );
+            });
+    }
+
+    /// Adds the correction of a piecewise kernel to the locals of a cell from the
+    /// multipoles of the cells of its c_list, which lie wholly within the kernel's
+    /// breakpoint of it.
+    fn correction_multipole_to_local(
+        &self,
+        key: u64,
+        c_list: &[u64],
+        local_coefficients_ref: &Mat<f64>,
+        cell_column_index: &usize,
+    ) {
+        // Map the c-cells to the unique operators required.
+        let mut unique_operators: BTreeMap<chebyshev::CorrectionKey, Vec<(u64, usize)>> =
+            BTreeMap::new();
+
+        c_list.iter().for_each(|c_cell| {
+            let (operator, permutation_index) = self.correction_key(key, *c_cell);
+
+            unique_operators
+                .entry(operator)
+                .or_insert(Vec::new())
+                .push((*c_cell, permutation_index));
+        });
+
+        unique_operators.iter().for_each(|(operator, c)| {
+            // An operator that is negligible is not stored.
+            if let Some((u, vt)) = self.precompute_operators.correction_operators.get(operator) {
+                self.apply_m2l_operator(
+                    u,
+                    Some(vt),
+                    None,
+                    c,
+                    local_coefficients_ref,
+                    cell_column_index,
+                );
+            }
+        });
+    }
+
+    /// Translates the multipoles of source cells that share an operator to the locals of
+    /// a cell:
+    ///  1) Permute the multipole coefficients for each source cell to align with the
+    ///     operator's reference vector
+    ///  2) Perform matrix-matrix multiplication
+    ///  3) Permute back to the original order
+    ///
+    /// `sources` holds each source cell and the index of its permutation. `vt` is `None`
+    /// for an uncompressed operator. `scaling` holds the factors that scale the operator
+    /// of a homogeneous kernel to the cell's level, and the rank of its log term.
+    fn apply_m2l_operator(
+        &self,
+        u: &Mat<f64>,
+        vt: Option<&Mat<f64>>,
+        scaling: Option<(f64, f64, usize)>,
+        sources: &[(u64, usize)],
+        local_coefficients_ref: &Mat<f64>,
+        cell_column_index: &usize,
+    ) {
+        for j in 0..self.nrhs {
+            let mut permuted_multipole_coefficients =
+                Mat::<f64>::zeros(sources.len(), self.precompute_operators.num_nodes_nd);
+
+            sources.iter().enumerate().for_each(|(row_idx, source)| {
+                let perm_indices = &self.precompute_operators.permutation_indices[source.1];
+
+                let source_column_index = self
+                    .tree_lists
+                    .source_key_to_index_map
+                    .get(&source.0)
+                    .unwrap()
+                    + j * self.tree_lists.source_key_to_index_map.len();
+
+                let source_multipole_coefficients =
+                    self.multipole_coefficients.col(source_column_index);
+
+                perm_indices
+                    .iter()
+                    .enumerate()
+                    .for_each(|(col_idx, perm_idx)| {
+                        permuted_multipole_coefficients[(row_idx, col_idx)] =
+                            source_multipole_coefficients[*perm_idx].clone();
                     });
+            });
 
-                    let u_lookup_values = self
-                        .precompute_operators
-                        .u
-                        .get(&(level as usize))
-                        .unwrap()
-                        .get(&reference_cell)
-                        .unwrap();
+            let mut permuted_local_coefficients: Mat<f64>;
 
-                    let mut permuted_local_coefficients: Mat<f64>;
+            match vt {
+                Some(vt) => {
+                    let mut reduced_coefficients = vt * permuted_multipole_coefficients.transpose();
 
-                    match self.compression_type {
-                        M2LCompressionType::ACA | M2LCompressionType::SVD => {
-                            let vt_lookup_values = self
-                                .precompute_operators
-                                .vt
-                                .get(&(level as usize))
-                                .unwrap()
-                                .get(&reference_cell)
-                                .unwrap();
-
-                            permuted_local_coefficients =
-                                vt_lookup_values * permuted_multipole_coefficients.transpose();
-                            permuted_local_coefficients =
-                                u_lookup_values * permuted_local_coefficients;
-                        }
-                        M2LCompressionType::None => {
-                            permuted_local_coefficients =
-                                u_lookup_values * permuted_multipole_coefficients.transpose();
-                        }
+                    // Scale the reduced coefficients, rank × source cells, to this level.
+                    if let Some((scale, log_scale, log_rank)) = scaling {
+                        let rank = reduced_coefficients.nrows() - log_rank;
+                        let mut main = reduced_coefficients.subrows_mut(0, rank);
+                        main *= Scale(scale);
+                        let mut log = reduced_coefficients.subrows_mut(rank, log_rank);
+                        log *= Scale(log_scale);
                     }
 
-                    unsafe {
-                        let cell_ptr = local_coefficients_ref
-                            .col(*cell_column_index + j * self.tree_lists.tree.len())
-                            .as_ptr() as *mut f64;
+                    permuted_local_coefficients = u * reduced_coefficients;
+                }
+                None => {
+                    permuted_local_coefficients = u * permuted_multipole_coefficients.transpose();
 
-                        v.iter().enumerate().for_each(|(col_idx, v_cell)| {
-                            let permutation_index =
-                                self.precompute_operators.permutation_lookups[v_cell.1];
-                            let inverse_perm =
-                                &self.precompute_operators.inverse_permutations[permutation_index];
-
-                            inverse_perm
-                                .iter()
-                                .enumerate()
-                                .for_each(|(row_idx, perm_idx)| {
-                                    *cell_ptr.add(row_idx) +=
-                                        permuted_local_coefficients[(*perm_idx, col_idx)];
-                                })
-                        });
+                    // Uncompressed operators are only shared between levels for
+                    // homogeneous kernels, which scale by a single factor.
+                    if let Some((scale, _, _)) = scaling {
+                        permuted_local_coefficients *= Scale(scale);
                     }
                 }
-            });
+            }
+
+            unsafe {
+                let cell_ptr = local_coefficients_ref
+                    .col(*cell_column_index + j * self.tree_lists.tree.len())
+                    .as_ptr() as *mut f64;
+
+                sources.iter().enumerate().for_each(|(col_idx, source)| {
+                    let inverse_perm = &self.precompute_operators.inverse_permutations[source.1];
+
+                    inverse_perm
+                        .iter()
+                        .enumerate()
+                        .for_each(|(row_idx, perm_idx)| {
+                            *cell_ptr.add(row_idx) +=
+                                permuted_local_coefficients[(*perm_idx, col_idx)];
+                        })
+                });
+            }
+        }
     }
 
     /// Calculates the index of the M2L vector based on the distance vector between the two cells.
@@ -1370,7 +1627,7 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
                 let chunk = indices.chunk(start..end, target_points);
 
                 if let Some(u_list) = self.tree_lists.u_lists.get(leaf) {
-                    self.particle_to_particle::<WITH_GRADS, D>(
+                    self.particle_to_particle::<WITH_GRADS, D, false>(
                         u_list,
                         target_points,
                         &chunk,
@@ -1378,6 +1635,19 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
                         target_gradients_ref,
                         source_values,
                     );
+                }
+
+                if K::PIECEWISE {
+                    if let Some(s_list) = self.tree_lists.s_lists.get(leaf) {
+                        self.particle_to_particle::<WITH_GRADS, D, true>(
+                            s_list,
+                            target_points,
+                            &chunk,
+                            target_values_ref,
+                            target_gradients_ref,
+                            source_values,
+                        );
+                    }
                 }
 
                 self.local_to_particle::<WITH_GRADS>(
@@ -1390,8 +1660,10 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
             });
     }
 
-    /// Direct interaction between particles of adjacent leaf cells.
-    fn particle_to_particle<const WITH_GRADS: bool, const D: usize>(
+    /// Direct interaction between the particles of a leaf cell and those of the leaf cells
+    /// of a list: the kernel for a u_list, or with `CORRECTION` the correction of a
+    /// piecewise kernel for an s_list.
+    fn particle_to_particle<const WITH_GRADS: bool, const D: usize, const CORRECTION: bool>(
         &self,
         u_list: &[u64],
         target_points: EvaluationTargets,
@@ -1403,14 +1675,13 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
         const B: usize = 4;
         let channels = if WITH_GRADS { D + 1 } else { 1 };
         let nrhs = self.nrhs;
-        let mut sums = vec![0.0; nrhs * channels * B];
-        for u_cell in u_list {
-            let Some(sources) = self.tree_lists.leaf_source_indices.get(u_cell) else {
-                continue;
-            };
-            for indices in cell_target_indices.chunks(B) {
-                sums.fill(0.0);
-                let targets: [[f64; D]; B] = std::array::from_fn(|t| {
+        let stride = nrhs * channels * B;
+        // Targets in blocks of `B`, gathered once, and one set of sums per block that is
+        // written to the targets after all the source cells.
+        let targets: Vec<[[f64; D]; B]> = cell_target_indices
+            .chunks(B)
+            .map(|indices| {
+                std::array::from_fn(|t| {
                     std::array::from_fn(|d| {
                         if t < indices.len() {
                             target_points.coordinate(indices[t], d)
@@ -1418,28 +1689,56 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
                             0.0
                         }
                     })
-                });
-                for &source_index in sources {
-                    let source: [f64; D] =
-                        std::array::from_fn(|d| self.source_points[(source_index, d)]);
+                })
+            })
+            .collect();
+        let mut sums = vec![0.0; targets.len() * stride];
+        let mut sources: Vec<[f64; D]> = Vec::new();
+        let mut weights: Vec<f64> = Vec::new();
+        for u_cell in u_list {
+            let Some(source_indices) = self.tree_lists.leaf_source_indices.get(u_cell) else {
+                continue;
+            };
+            // Gather the cell's sources and their weights once, so that every block of
+            // targets reads them from contiguous memory.
+            sources.clear();
+            sources.extend(
+                source_indices
+                    .iter()
+                    .map(|&index| std::array::from_fn(|d| self.source_points[(index, d)])),
+            );
+            weights.clear();
+            for &index in source_indices {
+                weights.extend((0..nrhs).map(|rhs| source_values[(index, rhs)]));
+            }
+            for ((indices, targets), sums) in cell_target_indices
+                .chunks(B)
+                .zip(&targets)
+                .zip(sums.chunks_exact_mut(stride))
+            {
+                for (source, weights) in sources.iter().zip(weights.chunks_exact(nrhs)) {
                     let mut values = [0.0; B];
                     let mut gradients = [[0.0; B]; D];
                     let mut evaluate_target = |t: usize| {
                         let target = &targets[t];
                         let mut gradient = [0.0; D];
-                        let value = if WITH_GRADS {
-                            self.kernel
-                                .evaluate_value_gradient(
-                                    faer::RowRef::from_slice(target),
-                                    faer::RowRef::from_slice(&source),
-                                    &mut gradient,
-                                )
-                                .expect("Kernel gradient support was pre-checked")
-                        } else {
-                            self.kernel.evaluate(
-                                faer::RowRef::from_slice(target),
-                                faer::RowRef::from_slice(&source),
-                            )
+                        // `CORRECTION` and `WITH_GRADS` are known when this is compiled,
+                        // so each instance holds one of these calls only.
+                        let (target, source) = (
+                            faer::RowRef::from_slice(target),
+                            faer::RowRef::from_slice(source),
+                        );
+                        let value = match (CORRECTION, WITH_GRADS) {
+                            (false, false) => self.kernel.evaluate(target, source),
+                            (false, true) => self
+                                .kernel
+                                .evaluate_value_gradient(target, source, &mut gradient)
+                                .expect("Kernel gradient support was pre-checked"),
+                            (true, false) => self.kernel.evaluate_correction(target, source),
+                            (true, true) => self
+                                .kernel
+                                .evaluate_correction_value_gradient(target, source, &mut gradient)
+                                .expect("Kernel gradient support was pre-checked"),
                         };
                         values[t] = value;
                         if WITH_GRADS {
@@ -1458,8 +1757,7 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
                         }
                     }
                     // Reuse each interaction across RHS; keep target lanes contiguous.
-                    for (rhs, sums) in sums.chunks_exact_mut(channels * B).enumerate() {
-                        let w = source_values[(source_index, rhs)];
+                    for (sums, &w) in sums.chunks_exact_mut(channels * B).zip(weights) {
                         for t in 0..B {
                             sums[t] += values[t] * w;
                             if WITH_GRADS {
@@ -1470,22 +1768,24 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
                         }
                     }
                 }
-                for rhs in 0..nrhs {
-                    for channel in 0..channels {
-                        let column = if channel == 0 {
-                            target_values_ref.col(rhs)
-                        } else {
-                            target_gradients_ref
-                                .expect("Gradient storage was pre-checked")
-                                .col(rhs * D + channel - 1)
-                        };
-                        let ptr = column.as_ptr() as *mut f64;
-                        // Parallel jobs write disjoint target-index chunks,
-                        // including within a leaf.
-                        for (t, &index) in indices.iter().enumerate() {
-                            unsafe {
-                                *ptr.add(index) += sums[(rhs * channels + channel) * B + t];
-                            }
+            }
+        }
+        for (indices, sums) in cell_target_indices.chunks(B).zip(sums.chunks_exact(stride)) {
+            for rhs in 0..nrhs {
+                for channel in 0..channels {
+                    let column = if channel == 0 {
+                        target_values_ref.col(rhs)
+                    } else {
+                        target_gradients_ref
+                            .expect("Gradient storage was pre-checked")
+                            .col(rhs * D + channel - 1)
+                    };
+                    let ptr = column.as_ptr() as *mut f64;
+                    // Parallel jobs write disjoint target-index chunks,
+                    // including within a leaf.
+                    for (t, &index) in indices.iter().enumerate() {
+                        unsafe {
+                            *ptr.add(index) += sums[(rhs * channels + channel) * B + t];
                         }
                     }
                 }
@@ -1603,7 +1903,7 @@ mod tests {
     fn evaluate_returns_error_for_target_outside_extents() {
         // Single 1D source point inside [0.0, 1.0].
         let source_points = Arc::new(mat![[0.5]]);
-        let interpolation_order = 3usize;
+        let accuracy = 1e-6;
         let kernel = TestKernel;
         let sparse_tree = false;
         // Explicit 1D extents: [xmin, xmax].
@@ -1611,7 +1911,7 @@ mod tests {
 
         let mut tree = FmmTree::new(
             source_points,
-            interpolation_order,
+            accuracy,
             kernel,
             sparse_tree,
             extents,
@@ -1646,17 +1946,17 @@ mod tests {
         let weights = Mat::from_fn(num_points, 1, |_, _| rng.random_range(-1.0..1.0));
         // Evaluate at the sources, as RBF matvecs do; sparse trees omit cells without sources.
         let target_points = source_points.as_ref().clone();
-        let interpolation_order = 5;
+        let accuracy = 1e-6;
         let params = FmmParams {
             max_points_per_cell: 32,
-            ..FmmParams::new_defaults(interpolation_order)
+            ..FmmParams::new_defaults()
         };
 
         for sparse_tree in [true, false] {
             let evaluate_new_tree = || {
                 let mut tree = FmmTree::new(
                     source_points.clone(),
-                    interpolation_order,
+                    accuracy,
                     TestKernel,
                     sparse_tree,
                     None,

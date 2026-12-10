@@ -14,20 +14,23 @@ who wish to experiment with or tune FMM performance. In most cases, the
 defaults provide an excellent balance between accuracy, memory usage, and
 computation time across a broad range of problems.
 
-Increasing the interpolation order improves accuracy but also increases
-computational cost. Default interpolation order:
-- Linear and Spheroidal kernels -> order `7`
-- ThinPlateSpline kernel -> order `9`
-- WendlandsC2 kernel -> order `9`
-- Gaussian and Cubic2 kernels -> order `10`
-- Cubic kernel -> order `11`  
-Orders that are too low may stall solver convergence.
+The interpolation order is chosen to meet the requested accuracy, so a smaller
+accuracy improves the approximation but also increases computational cost.
+By default (`accuracy` is `None`) the order used for fitting is measured, not predicted:
+the solver's first matrix-vector product is compared with direct sums at 300 sampled
+points, and the order is the lowest expected to keep that error within the fitting
+tolerance / 10. The order is then checked at that value and raised one step at a time
+while each step at least halves the error. Evaluators reuse the fitted order; a model
+without one (solved directly, or saved by an earlier version) evaluates with an accuracy
+of the fitting tolerance / 100. Both are in the units of the data values (a relative tolerance is
+scaled by the root mean square of the data values). Setting `accuracy` chooses the
+order from the kernel's interpolation error alone, for fitting and evaluation; an
+accuracy that is too loose may stall solver convergence.
 
 ### Default Values
-- `interpolation_order`: *kernel dependent*
+- `accuracy`: `None` (fitting order measured and reused for evaluation)
 - `max_points_per_cell`: [`SizePolicy::Auto`](crate::config::SizePolicy::Auto)
 - `compression_type`: [`FmmCompressionType::ACA`]
-- `epsilon`: `10^(-interpolation_order)`
 - `eval_chunk_size`: `1024`
 
 Maximum number of points per cell before it is subdivided.

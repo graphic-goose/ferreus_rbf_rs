@@ -10,7 +10,9 @@
 
 use crate::{
     KernelFunction, aca,
-    bbfmm::{M2LCompressionType, PrecomputeOperators},
+    bbfmm::{M2LCompressionType, M2LScaling, PrecomputeOperators},
+    linear_tree::{BreakpointSide, breakpoint_side_of_vector},
+    traits::Homogeneity,
     utils,
 };
 use faer::{
@@ -21,7 +23,7 @@ use faer::{
     unzip, zip,
 };
 use itertools::{Itertools, iproduct};
-use rayon::iter::{IntoParallelIterator, ParallelIterator};
+use rayon::iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use std::collections::HashMap;
 
 // # References
@@ -30,7 +32,7 @@ use std::collections::HashMap;
 // [3] Rajat Kaushik, Sandeep Kumar. Some Recursive relations of Chebyshev polynomials using standard Recurrence formulas. Int J Stat Appl Math 2016;1(1):43-45.
 
 /// Generates Chebyshev nodes between -1 and 1 of T_n(x) for the given interpolation order.
-fn generate_chebyshev_nodes(interpolation_order: &usize) -> Vec<f64> {
+pub(crate) fn generate_chebyshev_nodes(interpolation_order: &usize) -> Vec<f64> {
     (0..*interpolation_order)
         .rev()
         .map(|i| {
@@ -531,6 +533,25 @@ fn lookup_reference_vectors(
     matching_indices
 }
 
+/// Index, into the permutation tables of [`get_permutation_lookups`], of the symmetry
+/// that maps a transfer vector of any length onto its reference vector: the vector's
+/// absolute components in decreasing order.
+pub(crate) fn permutation_case(vector: &[i32]) -> usize {
+    let dimensions = vector.len();
+    let signs = vector
+        .iter()
+        .fold(0, |bits, &component| bits << 1 | (component >= 0) as usize);
+    let negated_sizes: Vec<i32> = vector.iter().map(|component| -component.abs()).collect();
+    let axis_order = utils::argsort(&negated_sizes);
+    let order_case = (0..dimensions)
+        .permutations(dimensions)
+        .position(|permutation| permutation == axis_order)
+        .unwrap();
+    let num_axis_orders: usize = (1..=dimensions).product();
+
+    signs * num_axis_orders + order_case
+}
+
 /// Precomputes the full set of permutation lookup tables to use in exploiting symmetries in M2L operators.
 fn get_permutation_lookups(
     dimensions: &usize,
@@ -675,6 +696,269 @@ fn generate_chebyshev_source_points(
     chebyshev_source_points
 }
 
+/// Smallest interpolation order considered when choosing it from an accuracy.
+const MIN_INTERPOLATION_ORDER: usize = 2;
+
+/// Largest interpolation order considered when choosing it from an accuracy.
+/// If the accuracy cannot be met by this order, it is used (best effort); the search also
+/// stops earlier where raising the order stops reducing the error (see [`raise_order`]).
+const MAX_INTERPOLATION_ORDER: usize = 16;
+
+/// Chooses the interpolation order from the requested accuracy.
+///
+/// The order is the smallest for which the far-field approximation
+/// `K(x, y) ≈ S_x K(x̄, ȳ) S_yᵀ` has a maximum error no greater than `accuracy`, for
+/// every reference M2L vector and every branch of the kernel (see
+/// [`KernelFunction::num_branches`]). The order is stepped up at the closest transfer
+/// vector, then raised until every reference vector meets the accuracy. Either step stops
+/// early where two consecutive orders each fail to halve the error (see [`raise_order`]).
+///
+/// A homogeneous kernel has the same relative error at every level, so it is checked at
+/// the coarsest interaction level (level 2) only. Any other kernel has a length scale,
+/// such as a range or a compact support, and the level where it is hardest to
+/// approximate depends on how that scale compares with the cells. It is checked at
+/// levels 2 to [`ORDER_SEARCH_DEEPEST_LEVEL`] and the worst level sets the order.
+///
+/// # Arguments
+///
+/// * `kernel` - Function handle for evaluating the kernel.
+/// * `accuracy` - Absolute accuracy of the far-field kernel approximation.
+/// * `dimensions` - Number of spatial dimensions (e.g., 1, 2, or 3).
+/// * `radius` - Half-width of the root node bounding box (defines cell scale).
+///
+/// # Returns
+///
+/// The interpolation order (number of Chebyshev nodes per dimension).
+pub(crate) fn interpolation_order_for_accuracy<K: KernelFunction + Sync>(
+    kernel: &K,
+    accuracy: f64,
+    dimensions: usize,
+    radius: f64,
+) -> usize {
+    let cell_lengths = order_search_cell_lengths(kernel, radius);
+    let (_, reference_m2l_vectors) = get_m2l_vectors(&dimensions);
+    let num_reference_cells = reference_m2l_vectors.nrows();
+    let closest = closest_m2l_vector(&reference_m2l_vectors, dimensions);
+
+    (0..kernel.num_branches())
+        .map(|branch| {
+            let error = |order: usize, i: usize| {
+                cell_lengths
+                    .iter()
+                    .map(|&cell_length| {
+                        m2l_interpolation_error(
+                            kernel,
+                            branch,
+                            order,
+                            reference_m2l_vectors.row(i),
+                            dimensions,
+                            cell_length,
+                        )
+                    })
+                    .fold(0.0f64, f64::max)
+            };
+
+            let order = raise_order(MIN_INTERPOLATION_ORDER, accuracy, |order| {
+                error(order, closest)
+            });
+
+            raise_order(order, accuracy, |order| {
+                (0..num_reference_cells)
+                    .into_par_iter()
+                    .map(|i| error(order, i))
+                    .reduce(|| 0.0, f64::max)
+            })
+        })
+        .max()
+        .unwrap_or(MIN_INTERPOLATION_ORDER)
+}
+
+/// Raises the order from `start`, one step at a time, while `error(order)` is above
+/// `accuracy` and below [`MAX_INTERPOLATION_ORDER`].
+///
+/// A kernel with a kink, such as a range or a compact support, stops improving with the
+/// order after a few steps. When two consecutive steps each fail to halve the error, the
+/// order before them is returned (best effort).
+fn raise_order(start: usize, accuracy: f64, error: impl Fn(usize) -> f64) -> usize {
+    let mut order = start;
+    let mut current = error(order);
+    let mut stalled = false;
+
+    while current > accuracy && order < MAX_INTERPOLATION_ORDER {
+        let next = error(order + 1);
+        let halved = next <= 0.5 * current;
+        if !halved && stalled {
+            return order - 1;
+        }
+        stalled = !halved;
+        order += 1;
+        current = next;
+    }
+
+    order
+}
+
+/// Maximum error of the far-field approximation at `order` for the closest well-separated
+/// cell pair, over the kernel branches and the levels that
+/// [`interpolation_order_for_accuracy`] checks.
+///
+/// The error at the other transfer vectors falls off with the order at a similar rate,
+/// so the ratio of this value at two orders estimates how the error of a whole
+/// evaluation changes between them.
+pub(crate) fn interpolation_error_for_order<K: KernelFunction + Sync>(
+    kernel: &K,
+    order: usize,
+    dimensions: usize,
+    radius: f64,
+) -> f64 {
+    let cell_lengths = order_search_cell_lengths(kernel, radius);
+    let (_, reference_m2l_vectors) = get_m2l_vectors(&dimensions);
+    let closest = closest_m2l_vector(&reference_m2l_vectors, dimensions);
+
+    (0..kernel.num_branches())
+        .flat_map(|branch| cell_lengths.iter().map(move |&length| (branch, length)))
+        .map(|(branch, cell_length)| {
+            m2l_interpolation_error(
+                kernel,
+                branch,
+                order,
+                reference_m2l_vectors.row(closest),
+                dimensions,
+                cell_length,
+            )
+        })
+        .fold(0.0f64, f64::max)
+}
+
+/// Cell lengths at which the order search checks the kernel: level 2, the coarsest level
+/// with M2L interactions, and, for a kernel that is not homogeneous, the finer levels down
+/// to [`ORDER_SEARCH_DEEPEST_LEVEL`].
+fn order_search_cell_lengths<K: KernelFunction>(kernel: &K, radius: f64) -> Vec<f64> {
+    let cell_length = radius / 2.0;
+    let num_levels = match kernel.homogeneity() {
+        Some(_) => 1,
+        None => ORDER_SEARCH_DEEPEST_LEVEL - M2L_REFERENCE_LEVEL + 1,
+    };
+    (0..num_levels)
+        .map(|k| cell_length / 2f64.powi(k as i32))
+        .collect()
+}
+
+/// Index of the closest well-separated reference M2L vector, `(2, 0, ...)`.
+fn closest_m2l_vector(reference_m2l_vectors: &Mat<i32>, dimensions: usize) -> usize {
+    (0..reference_m2l_vectors.nrows())
+        .find(|&i| {
+            reference_m2l_vectors[(i, 0)] == 2
+                && (1..dimensions).all(|d| reference_m2l_vectors[(i, d)] == 0)
+        })
+        .unwrap()
+}
+
+/// Maximum error of the far-field approximation of one kernel branch between a source
+/// cell centred at the origin and a target cell at `reference_vector · cell_length`.
+///
+/// The error is measured on a grid of points in each cell, including its faces and
+/// corners, where interpolation errors peak.
+fn m2l_interpolation_error<K: KernelFunction + Sync>(
+    kernel: &K,
+    branch: usize,
+    order: usize,
+    reference_vector: RowRef<i32>,
+    dimensions: usize,
+    cell_length: f64,
+) -> f64 {
+    let nodes = generate_chebyshev_nodes(&order);
+    let (polynomial_nodes, _) = evaluate_chebyshev_polynomials(order, order, &nodes, false);
+
+    // The same Chebyshev node layout as the M2L operators.
+    let source_nodes = generate_chebyshev_target_points(&nodes, &dimensions, &cell_length);
+    let target_nodes = generate_chebyshev_source_points(
+        &nodes,
+        reference_vector,
+        &order,
+        &dimensions,
+        &cell_length,
+    );
+
+    let samples_per_axis = match dimensions {
+        1 => 64,
+        2 => 14,
+        _ => 6,
+    };
+    let unit_values: Vec<f64> = (0..samples_per_axis)
+        .map(|i| i as f64 / (samples_per_axis - 1) as f64 - 0.5)
+        .collect();
+    let unit_samples = utils::cartesian_product(&unit_values, dimensions);
+
+    let source_center = vec![0.0; dimensions];
+    let target_center: Vec<f64> = (0..dimensions)
+        .map(|d| reference_vector[d] as f64 * cell_length)
+        .collect();
+
+    let mut target_samples = Mat::<f64>::from_fn(unit_samples.nrows(), dimensions, |i, d| {
+        target_center[d] + unit_samples[(i, d)] * cell_length
+    });
+    let mut source_samples = Mat::<f64>::from_fn(unit_samples.nrows(), dimensions, |i, d| {
+        source_center[d] + unit_samples[(i, d)] * cell_length
+    });
+
+    let branch_matrix = |targets: MatRef<f64>, sources: MatRef<f64>| {
+        Mat::<f64>::from_fn(targets.nrows(), sources.nrows(), |i, j| {
+            kernel.evaluate_branch(branch, targets.row(i), sources.row(j))
+        })
+    };
+
+    let exact = branch_matrix(target_samples.as_ref(), source_samples.as_ref());
+
+    let s_target = get_approximation_coefficients(
+        order,
+        &mut target_samples,
+        &target_center,
+        &cell_length,
+        &polynomial_nodes,
+        &dimensions,
+        false,
+    )
+    .values;
+    let s_source = get_approximation_coefficients(
+        order,
+        &mut source_samples,
+        &source_center,
+        &cell_length,
+        &polynomial_nodes,
+        &dimensions,
+        false,
+    )
+    .values;
+
+    // K(x̄, ȳ) S_yᵀ, built in blocks of target nodes to bound memory at high orders.
+    let num_nodes = target_nodes.nrows();
+    let block_size = 256;
+    let blocks: Vec<Mat<f64>> = (0..num_nodes.div_ceil(block_size))
+        .into_par_iter()
+        .map(|block| {
+            let start = block * block_size;
+            let rows = block_size.min(num_nodes - start);
+            branch_matrix(target_nodes.subrows(start, rows), source_nodes.as_ref())
+                * s_source.transpose()
+        })
+        .collect();
+
+    let mut k_s_source = Mat::<f64>::zeros(num_nodes, s_source.nrows());
+    for (block, values) in blocks.iter().enumerate() {
+        k_s_source
+            .subrows_mut(block * block_size, values.nrows())
+            .copy_from(values);
+    }
+
+    let approximation = &s_target * &k_s_source;
+
+    let mut max_error = 0.0f64;
+    zip!(approximation.as_ref(), exact.as_ref())
+        .for_each(|unzip!(a, e)| max_error = max_error.max((*a - *e).abs()));
+    max_error
+}
+
 /// Precomputes all necessary interpolation and translation operators for the
 /// Chebyshev-based Black-Box Fast Multipole Method (BBFMM).
 ///
@@ -691,7 +975,8 @@ fn generate_chebyshev_source_points(
 /// * `radius` - Half-width of the root node bounding box (defines cell scale).
 /// * `depth` - Maximum depth of the FMM octree.
 /// * `kernel_function` - Function handle for evaluating the kernel.
-/// * `use_svd_compression` - Whether to compress M2L operators using ACA and SVD recompression.
+/// * `compression_type` - How the M2L operators are compressed, to the tolerance of
+///   [`compression_tolerance`].
 ///
 /// # Returns
 ///
@@ -703,7 +988,8 @@ pub fn precompute_approximation_operators<K: KernelFunction + Send + Sync>(
     depth: u64,
     kernel: &K,
     compression_type: &M2LCompressionType,
-    epsilon: f64,
+    breakpoint: Option<f64>,
+    correction_keys: &[CorrectionKey],
 ) -> PrecomputeOperators {
     // let num_child_cells = (2 as usize).pow(dimensions as u32);
     let num_nodes_nd = interpolation_order.pow(dimensions as u32);
@@ -734,23 +1020,36 @@ pub fn precompute_approximation_operators<K: KernelFunction + Send + Sync>(
 
     let num_reference_cells = reference_m2l_vectors.shape().0;
 
-    // Parallel loop to calculate the compressed M2L operators for each level in parallel.
-    let level_operators: Vec<(usize, HashMap<usize, Mat<f64>>, HashMap<usize, Mat<f64>>)> = (2
-        ..depth as usize + 1)
-        .into_par_iter()
-        .map(|level| {
-            // Length of the cell at the current level.
-            let cell_length_level = radius / (2usize.pow(level as u32 - 1)) as f64;
+    // A homogeneous kernel's operators are computed for the coarsest interaction level
+    // only and scaled for the finer levels when they are applied. The extra term of a
+    // log-homogeneous kernel is appended to the compressed factors, so uncompressed
+    // operators of such a kernel are computed for every level instead.
+    let homogeneity = match (kernel.homogeneity(), compression_type) {
+        (Some(Homogeneity::LogHomogeneous { .. }), M2LCompressionType::None) => None,
+        (homogeneity, _) => homogeneity,
+    };
+    let operator_levels: Vec<usize> = match homogeneity {
+        Some(_) => (M2L_REFERENCE_LEVEL..depth as usize + 1).take(1).collect(),
+        None => (M2L_REFERENCE_LEVEL..depth as usize + 1).collect(),
+    };
+    let log_degree = match homogeneity {
+        Some(Homogeneity::LogHomogeneous { degree }) => Some(degree),
+        _ => None,
+    };
 
-            // Generate Chebyshev target points.
-            let target_points =
-                generate_chebyshev_target_points(&nodes, &dimensions, &cell_length_level);
+    // Compress the operator of every (level, reference vector) pair in parallel.
+    let blocks: Vec<(usize, usize, (Mat<f64>, Mat<f64>), Option<(Mat<f64>, Mat<f64>)>)> =
+        operator_levels
+            .iter()
+            .flat_map(|&level| (0..num_reference_cells).map(move |i| (level, i)))
+            .collect::<Vec<_>>()
+            .into_par_iter()
+            .map(|(level, i)| {
+                // Length of the cell at the current level.
+                let cell_length_level = radius / (2usize.pow(level as u32 - 1)) as f64;
 
-            // Maps for the reference M2L operators for the current level.
-            let mut u_level: HashMap<usize, Mat<f64>> = HashMap::new();
-            let mut vt_level: HashMap<usize, Mat<f64>> = HashMap::new();
-
-            for i in 0..num_reference_cells {
+                let target_points =
+                    generate_chebyshev_target_points(&nodes, &dimensions, &cell_length_level);
                 let source_points = generate_chebyshev_source_points(
                     &nodes,
                     reference_m2l_vectors.row(i),
@@ -759,86 +1058,87 @@ pub fn precompute_approximation_operators<K: KernelFunction + Send + Sync>(
                     &cell_length_level,
                 );
 
-                match compression_type {
-                    M2LCompressionType::ACA => {
-                        // Use Adaptive Cross Approximation (ACA) with partial pivoting
-                        // followed by an SVD recompression to compress the M2L operators.
-                        let num_rows = target_points.shape().0;
-                        let num_columns = source_points.shape().0;
+                let epsilon = compression_tolerance(interpolation_order);
 
-                        // Given the way the M2L operators are used in the FMM we need to parse the source and target
-                        // points to the generator in the opposite order to what you'd expect.
-                        // i.e. The target_points input for the function needs to be the Chebyshev source_points and
-                        // the source_points input for the function needs to be the Chebyshev target_points.
-                        let matrix_subset_generator =
-                            |rows_start: &usize,
-                             rows_end: &usize,
-                             columns_start: &usize,
-                             columns_end: &usize| {
-                                utils::get_a_matrix_subset(
-                                    &source_points,
-                                    &target_points,
-                                    kernel,
-                                    rows_start,
-                                    rows_end,
-                                    columns_start,
-                                    columns_end,
-                                )
-                            };
+                // A pair that the breakpoint of a piecewise kernel cuts uses the
+                // kernel's outer formula, which is smooth; the s_lists and c_lists add
+                // the correction.
+                let cut = breakpoint.is_some_and(|breakpoint| {
+                    let vector: Vec<i32> = reference_m2l_vectors.row(i).iter().copied().collect();
+                    breakpoint_side_of_vector(&vector, cell_length_level, breakpoint)
+                        == BreakpointSide::Cut
+                });
+                let operator = match cut {
+                    true => compress_m2l_operator(
+                        &OuterFormula(kernel),
+                        &source_points,
+                        &target_points,
+                        compression_type,
+                        correction_tolerance(epsilon),
+                    ),
+                    false => compress_m2l_operator(
+                        kernel,
+                        &source_points,
+                        &target_points,
+                        compression_type,
+                        epsilon,
+                    ),
+                };
 
-                        let (u, v) = aca::aca_partial_pivoting(
-                            num_rows,
-                            num_columns,
-                            matrix_subset_generator,
-                            &epsilon,
-                        );
+                // The r^degree operator of a log-homogeneous kernel, in factored form.
+                let log_operator = log_degree.map(|degree| {
+                    power_operator_factors(degree, &source_points, &target_points, epsilon)
+                });
 
-                        let (truncated_u, truncated_vt) = aca::recompress_aca(&u, &v, &epsilon);
+                (level, i, operator, log_operator)
+            })
+            .collect();
 
-                        u_level.insert(i, truncated_u);
-                        vt_level.insert(i, truncated_vt);
-                    }
-                    M2LCompressionType::SVD => {
-                        let a_matrix = utils::get_a_matrix(&source_points, &target_points, kernel);
-
-                        let svd = a_matrix.svd().unwrap();
-                        let ur = svd.U(); // Left singular vectors (k × k)
-                        let sr = svd.S(); // Singular values (vector of length k)
-                        let vrt = svd.V().transpose(); // Right singular vectors transposed (k × k)
-
-                        // Determine new target rank based on cumulative sum of squares
-                        let sigma_vec: Vec<f64> = sr.column_vector().iter().cloned().collect();
-                        let new_rank = aca::calculate_singular_values_cutoff(sigma_vec, &epsilon);
-
-                        // Recompress: U = Q_u * U_r * diag(sigma), V = V_r^T * Q_v^T
-                        let truncated_u = ur.subcols(0, new_rank).to_owned();
-                        let truncated_vt = sr.column_vector().subrows(0, new_rank).as_diagonal()
-                            * vrt.subrows(0, new_rank);
-
-                        u_level.insert(i, truncated_u);
-                        vt_level.insert(i, truncated_vt);
-                    }
-                    M2LCompressionType::None => {
-                        // Create full-size M2L reference operators.
-                        let k_values = utils::get_a_matrix(&source_points, &target_points, kernel);
-
-                        u_level.insert(i, k_values);
-                    }
-                }
-            }
-
-            (level, u_level, vt_level)
-        })
-        .collect();
-
-    // Aggregate the results into the final HashMaps
     let mut truncated_u: HashMap<usize, HashMap<usize, Mat<f64>>> = HashMap::new();
     let mut truncated_vt: HashMap<usize, HashMap<usize, Mat<f64>>> = HashMap::new();
+    let mut log_ranks: HashMap<usize, usize> = HashMap::new();
 
-    for (level, u_map, vt_map) in level_operators {
-        truncated_u.insert(level, u_map);
-        truncated_vt.insert(level, vt_map);
+    for (level, i, (mut u, mut vt), log_operator) in blocks {
+        // Append the factors of the log term: [U | U_log] and [Vt ; Vt_log].
+        if let Some((log_u, log_vt)) = log_operator {
+            let rank = u.ncols();
+            let log_rank = log_u.ncols();
+            u = Mat::from_fn(u.nrows(), rank + log_rank, |r, k| match k < rank {
+                true => u[(r, k)],
+                false => log_u[(r, k - rank)],
+            });
+            vt = Mat::from_fn(rank + log_rank, vt.ncols(), |k, col| match k < rank {
+                true => vt[(k, col)],
+                false => log_vt[(k - rank, col)],
+            });
+            log_ranks.insert(i, log_rank);
+        }
+        truncated_u.entry(level).or_default().insert(i, u);
+        truncated_vt.entry(level).or_default().insert(i, vt);
     }
+
+    let m2l_scaling = homogeneity.map(|homogeneity| M2LScaling {
+        homogeneity,
+        reference_level: M2L_REFERENCE_LEVEL,
+        log_ranks,
+    });
+
+    // The operators of a piecewise kernel's correction, for the c_lists.
+    let correction_operators = correction_keys
+        .par_iter()
+        .filter_map(|key| {
+            compress_correction_operator(
+                kernel,
+                key,
+                &nodes,
+                dimensions,
+                radius,
+                compression_type,
+                correction_tolerance(compression_tolerance(interpolation_order)),
+            )
+            .map(|operator| (*key, operator))
+        })
+        .collect();
 
     PrecomputeOperators {
         num_nodes_nd,
@@ -846,10 +1146,290 @@ pub fn precompute_approximation_operators<K: KernelFunction + Send + Sync>(
         m2m_transfer_operators,
         u: truncated_u,
         vt: truncated_vt,
+        correction_operators,
         permutation_indices,
         inverse_permutations,
         permutation_lookups,
         reference_vector_lookups,
+        m2l_scaling,
+    }
+}
+
+/// Relative tolerance for compressing the M2L operators at an interpolation order.
+///
+/// Each operator is truncated to `||K - U Vᵀ||_F <= ε ||K||_F` with `ε = 10^-order`,
+/// relative to the operator's own magnitude, in line with the accuracy of the
+/// interpolation. It is kept at or above `1e-14`: below that the factors only fit
+/// rounding error and the compression stops truncating, which makes high orders very
+/// slow to precompute.
+///
+/// The tolerance is deliberately not loosened for operators whose kernel values are
+/// small, such as the far cells of a decaying kernel: fitted weights are often large and
+/// cancel, so a small absolute error per entry can still produce a large error in the
+/// result.
+pub(crate) fn compression_tolerance(interpolation_order: usize) -> f64 {
+    10f64.powi(-(interpolation_order as i32)).max(1e-14)
+}
+
+/// Compression tolerance of the operators of a piecewise kernel's outer formula and of
+/// its correction, from the tolerance of the ordinary M2L operators.
+///
+/// Fitted weights cancel to many digits in sums of the kernel, but not in the sums of
+/// the outer formula and of the correction taken separately, so their operators are
+/// compressed more tightly than the ordinary ones.
+fn correction_tolerance(epsilon: f64) -> f64 {
+    (epsilon * 1e-2).max(1e-14)
+}
+
+/// The outer formula of a piecewise kernel, continued to all distances.
+struct OuterFormula<'a, K>(&'a K);
+
+impl<K: KernelFunction> KernelFunction for OuterFormula<'_, K> {
+    #[inline(always)]
+    fn evaluate(&self, target: RowRef<f64>, source: RowRef<f64>) -> f64 {
+        self.0.evaluate(target, source) - self.0.evaluate_correction(target, source)
+    }
+}
+
+/// The correction of a piecewise kernel.
+struct Correction<'a, K>(&'a K);
+
+impl<K: KernelFunction> KernelFunction for Correction<'_, K> {
+    #[inline(always)]
+    fn evaluate(&self, target: RowRef<f64>, source: RowRef<f64>) -> f64 {
+        self.0.evaluate_correction(target, source)
+    }
+}
+
+/// Identifies an operator of a piecewise kernel's correction: the tree levels of the
+/// target cell and of the source cell, and the reference vector of the target cell's
+/// centre from the source cell's, in half sides of the smaller cell.
+pub type CorrectionKey = (u64, u64, [i32; 3]);
+
+/// The key of the correction operator between two cells, and the index of the
+/// permutation that maps the pair onto the key's reference vector.
+pub(crate) fn correction_key(
+    target: (&[f64], f64, u64),
+    source: (&[f64], f64, u64),
+) -> (CorrectionKey, usize) {
+    let (center, length, level) = target;
+    let (source_center, source_length, source_level) = source;
+    let half_side = 0.5 * length.min(source_length);
+    let vector: Vec<i32> = center
+        .iter()
+        .zip(source_center.iter())
+        .map(|(c, v)| ((c - v) / half_side).round() as i32)
+        .collect();
+
+    let mut sizes: Vec<i32> = vector.iter().map(|component| component.abs()).collect();
+    sizes.sort_unstable_by(|a, b| b.cmp(a));
+    let mut reference_vector = [0; 3];
+    reference_vector[..sizes.len()].copy_from_slice(&sizes);
+
+    ((level, source_level, reference_vector), permutation_case(&vector))
+}
+
+/// Stride for spreading kernel samples over all point pairs: Knuth's multiplicative
+/// hashing constant, about 2^32 / φ (golden ratio). Consecutive multiples, taken modulo
+/// the number of pairs, are spread evenly over both point sets, whereas an even step
+/// repeats the same few columns in every row. It is prime and larger than any pair
+/// count (at most 16^6), so it is coprime to it and no pair is sampled twice.
+const PAIR_SAMPLING_STRIDE: u64 = 2_654_435_761;
+
+/// Root-mean-square size of the kernel between two sets of points, from a sample.
+fn sampled_kernel_size<K: KernelFunction>(kernel: &K, a: &Mat<f64>, b: &Mat<f64>) -> f64 {
+    let pairs = a.nrows() * b.nrows();
+    let samples = pairs.min(4096);
+    let sum: f64 = (0..samples)
+        .map(|k| {
+            // A stride that is coprime to the number of pairs visits both sets evenly.
+            let pair = ((k as u64 * PAIR_SAMPLING_STRIDE) % pairs as u64) as usize;
+            let value = kernel.evaluate(a.row(pair / b.nrows()), b.row(pair % b.nrows()));
+            value * value
+        })
+        .sum();
+
+    (sum / samples as f64).sqrt()
+}
+
+/// Compresses the operator of a piecewise kernel's correction between the Chebyshev
+/// nodes of two cells that lie wholly within the breakpoint, laid out like the M2L
+/// operators.
+///
+/// The operator is added to that of the kernel's outer formula, so it is truncated to
+/// `epsilon` relative to the size of the outer formula, and `None` is returned when it
+/// is negligible at that tolerance.
+fn compress_correction_operator<K: KernelFunction>(
+    kernel: &K,
+    key: &CorrectionKey,
+    nodes: &Vec<f64>,
+    dimensions: usize,
+    radius: f64,
+    compression_type: &M2LCompressionType,
+    epsilon: f64,
+) -> Option<(Mat<f64>, Mat<f64>)> {
+    let (level, source_level, reference_vector) = *key;
+    let level_length = |level: u64| radius / (2usize.pow(level as u32 - 1)) as f64;
+    let (length, source_length) = (level_length(level), level_length(source_level));
+    let half_side = 0.5 * length.min(source_length);
+
+    // As for the M2L operators, the source cell is at the origin and the target cell is
+    // at the reference vector.
+    let source_cell_points = generate_chebyshev_target_points(nodes, &dimensions, &source_length);
+    let mut target_cell_points = generate_chebyshev_target_points(nodes, &dimensions, &length);
+    target_cell_points.row_iter_mut().for_each(|row| {
+        row.iter_mut()
+            .enumerate()
+            .for_each(|(axis, x)| *x += reference_vector[axis] as f64 * half_side);
+    });
+
+    let outer_size =
+        sampled_kernel_size(&OuterFormula(kernel), &target_cell_points, &source_cell_points);
+    let size = sampled_kernel_size(&Correction(kernel), &target_cell_points, &source_cell_points);
+    if size <= epsilon * outer_size {
+        return None;
+    }
+
+    // The operator is applied in factored form, so it is always compressed.
+    let compression_type = match compression_type {
+        M2LCompressionType::None => &M2LCompressionType::ACA,
+        compressed => compressed,
+    };
+
+    Some(compress_m2l_operator(
+        &Correction(kernel),
+        &target_cell_points,
+        &source_cell_points,
+        compression_type,
+        (epsilon * outer_size / size).min(0.1),
+    ))
+}
+
+/// The finest tree level checked when choosing the order of a kernel that is not
+/// homogeneous. Trees rarely go deeper, and finer cells are small next to a kernel's
+/// length scale, where it is smooth.
+const ORDER_SEARCH_DEEPEST_LEVEL: usize = 10;
+
+/// The coarsest tree level with M2L interactions, at which the operators of a homogeneous
+/// kernel are computed.
+pub(crate) const M2L_REFERENCE_LEVEL: usize = 2;
+
+/// Compresses the M2L operator between the Chebyshev nodes of two cells.
+///
+/// Returns the left and right factors, or for [`M2LCompressionType::None`] the full
+/// operator and an empty right factor.
+fn compress_m2l_operator<K: KernelFunction>(
+    kernel: &K,
+    source_points: &Mat<f64>,
+    target_points: &Mat<f64>,
+    compression_type: &M2LCompressionType,
+    epsilon: f64,
+) -> (Mat<f64>, Mat<f64>) {
+    match compression_type {
+        M2LCompressionType::ACA => {
+            // Use Adaptive Cross Approximation (ACA) with partial pivoting
+            // followed by an SVD recompression to compress the M2L operators.
+            let num_rows = target_points.shape().0;
+            let num_columns = source_points.shape().0;
+
+            // Given the way the M2L operators are used in the FMM we need to parse the source and target
+            // points to the generator in the opposite order to what you'd expect.
+            // i.e. The target_points input for the function needs to be the Chebyshev source_points and
+            // the source_points input for the function needs to be the Chebyshev target_points.
+            let matrix_subset_generator =
+                |rows_start: &usize, rows_end: &usize, columns_start: &usize, columns_end: &usize| {
+                    utils::get_a_matrix_subset(
+                        source_points,
+                        target_points,
+                        kernel,
+                        rows_start,
+                        rows_end,
+                        columns_start,
+                        columns_end,
+                    )
+                };
+
+            let (u, v) =
+                aca::aca_partial_pivoting(num_rows, num_columns, matrix_subset_generator, &epsilon);
+
+            aca::recompress_aca(&u, &v, &epsilon)
+        }
+        M2LCompressionType::SVD => {
+            let a_matrix = utils::get_a_matrix(source_points, target_points, kernel);
+
+            let svd = a_matrix.svd().unwrap();
+            let ur = svd.U(); // Left singular vectors (k × k)
+            let sr = svd.S(); // Singular values (vector of length k)
+            let vrt = svd.V().transpose(); // Right singular vectors transposed (k × k)
+
+            // Determine new target rank based on cumulative sum of squares
+            let sigma_vec: Vec<f64> = sr.column_vector().iter().cloned().collect();
+            let new_rank = aca::calculate_singular_values_cutoff(sigma_vec, &epsilon);
+
+            // Recompress: U = Q_u * U_r * diag(sigma), V = V_r^T * Q_v^T
+            let truncated_u = ur.subcols(0, new_rank).to_owned();
+            let truncated_vt =
+                sr.column_vector().subrows(0, new_rank).as_diagonal() * vrt.subrows(0, new_rank);
+
+            (truncated_u, truncated_vt)
+        }
+        M2LCompressionType::None => {
+            // Create full-size M2L reference operators.
+            (
+                utils::get_a_matrix(source_points, target_points, kernel),
+                Mat::new(),
+            )
+        }
+    }
+}
+
+/// Factors of the operator `|a_i - b_j|^degree` between the Chebyshev nodes `a` of the
+/// source cell and `b` of the target cell, laid out like the M2L operators.
+///
+/// For degree 2 the factors are exact: `|a|^2 + |b|^2 - 2 a·b` has rank `d + 2`. Other
+/// even degrees are compressed by SVD.
+fn power_operator_factors(
+    degree: i32,
+    source_points: &Mat<f64>,
+    target_points: &Mat<f64>,
+    epsilon: f64,
+) -> (Mat<f64>, Mat<f64>) {
+    if degree == 2 {
+        let dimensions = source_points.ncols();
+        let squared_norm = |row: RowRef<f64>| row.iter().map(|x| x * x).sum::<f64>();
+
+        let u = Mat::from_fn(source_points.nrows(), dimensions + 2, |i, k| match k {
+            0 => squared_norm(source_points.row(i)),
+            1 => 1.0,
+            _ => source_points[(i, k - 2)],
+        });
+        let vt = Mat::from_fn(dimensions + 2, target_points.nrows(), |k, j| match k {
+            0 => 1.0,
+            1 => squared_norm(target_points.row(j)),
+            _ => -2.0 * target_points[(j, k - 2)],
+        });
+
+        return (u, vt);
+    }
+
+    compress_m2l_operator(
+        &PowerKernel { degree },
+        source_points,
+        target_points,
+        &M2LCompressionType::SVD,
+        epsilon,
+    )
+}
+
+/// The kernel `r^degree`, used for the extra term of a log-homogeneous kernel.
+struct PowerKernel {
+    degree: i32,
+}
+
+impl KernelFunction for PowerKernel {
+    fn evaluate(&self, target: RowRef<f64>, source: RowRef<f64>) -> f64 {
+        let r2: f64 = target.iter().zip(source.iter()).map(|(t, s)| (t - s) * (t - s)).sum();
+        r2.powf(0.5 * self.degree as f64)
     }
 }
 
@@ -1017,4 +1597,23 @@ fn get_tensor_product_coefficients<const D: usize>(
 pub struct ApproximationCoefficients {
     pub values: Mat<f64>,
     pub gradients: Option<Mat<f64>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permutation_case_matches_the_lookup_tables() {
+        for dimensions in 1..=3 {
+            let (all_m2l_vectors, reference_m2l_vectors) = get_m2l_vectors(&dimensions);
+            let (_, _, permutation_lookups, _) =
+                get_permutation_lookups(&dimensions, &3, &all_m2l_vectors, &reference_m2l_vectors);
+
+            for (index, vector) in all_m2l_vectors.row_iter().enumerate() {
+                let vector: Vec<i32> = vector.iter().copied().collect();
+                assert_eq!(permutation_case(&vector), permutation_lookups[index], "{vector:?}");
+            }
+        }
+    }
 }

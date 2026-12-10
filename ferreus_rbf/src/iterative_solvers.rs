@@ -28,6 +28,10 @@ use std::sync::Arc;
 /// - `b`: Right-hand side vector
 /// - `m`: Optional right preconditioner function M(x)
 /// - `x0`: Optional initial guess
+/// - `first_direction`: Optional `(z, A z)` for the first Krylov direction, used in place of
+///   the first preconditioner application and matrix-vector product. `z` is meant to be the
+///   preconditioner applied to the initial residual (then the iterates are unchanged), but
+///   FGMRES accepts any direction. Both are scaled by the initial residual norm here.
 /// - `max_outer_iterations`: Maximum restart cycles
 /// - `max_inner_iterations`: Krylov subspace size per restart
 /// - `tolerance`: Stopping criterion
@@ -40,6 +44,7 @@ pub fn fgmres<A, M>(
     b: MatRef<f64>,
     m: Option<&M>,
     x0: Option<&Mat<f64>>,
+    first_direction: Option<(MatRef<f64>, MatRef<f64>)>,
     max_outer_iterations: usize,
     max_inner_iterations: usize,
     tolerance: &FittingAccuracy,
@@ -50,9 +55,18 @@ where
     M: Fn(MatRef<f64>) -> Mat<f64>,
 {
     let n = b.nrows();
-    let mut x = x0.cloned().unwrap_or_else(|| Mat::zeros(n, 1));
-
-    let mut r = b - &a(x.as_ref());
+    let (mut x, mut r) = match x0.is_some() {
+        true => {
+            let x = x0.cloned().unwrap();
+            let r = b - &a(x.as_ref());
+            (x, r)
+        }
+        false =>  {
+            let x = Mat::zeros(n, 1);
+            let r = b.clone().to_owned();
+            (x, r)
+        }
+    };
     let beta = match tolerance.tolerance_type {
         FittingAccuracyType::Absolute => r.col(0).norm_max(),
         FittingAccuracyType::Relative => r.col(0).norm_l2(),
@@ -85,16 +99,24 @@ where
         g[(0, 0)] = r_norm;
 
         for j in 0..max_inner_iterations {
-            // Apply preconditioner
-            let vj = v.col(j);
-            let w = match m {
-                Some(mfun) => mfun(vj.as_mat_ref().as_col_shape(1)),
-                None => vj.as_mat_ref().as_col_shape(1).to_owned(),
-            };
-            z.col_mut(j).copy_from(&w.col(0));
+            let mut wj = match (outer, j, first_direction) {
+                (0, 0, Some((z0, az0))) => {
+                    z.col_mut(0).copy_from(&(z0.to_owned() / r_norm).col(0));
+                    az0.to_owned() / r_norm
+                }
+                _ => {
+                    // Apply preconditioner
+                    let vj = v.col(j);
+                    let w = match m {
+                        Some(mfun) => mfun(vj.as_mat_ref().as_col_shape(1)),
+                        None => vj.as_mat_ref().as_col_shape(1).to_owned(),
+                    };
+                    z.col_mut(j).copy_from(&w.col(0));
 
-            // Apply matvec operator
-            let mut wj = a(w.as_ref());
+                    // Apply matvec operator
+                    a(w.as_ref())
+                }
+            };
 
             // Modified Gram-Schmidt orthogonalization
             for i in 0..=j {
@@ -281,4 +303,47 @@ where
     }
 
     sg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Seeding FGMRES with the preconditioned right-hand side and its product reproduces
+    /// the iterates of a zero initial guess, while skipping those two operator applications.
+    #[test]
+    fn first_direction_matches_zero_start() {
+        let n = 40;
+        let a_mat = Mat::from_fn(n, n, |i, j| {
+            if i == j { 4.0 + i as f64 * 0.1 } else { 1.0 / (1.0 + (i as f64 - j as f64).abs()) }
+        });
+        let b = Mat::from_fn(n, 1, |i, _| (i as f64 * 0.7).sin());
+        let a = |x: MatRef<f64>| &a_mat * x;
+        // A diagonal (Jacobi) preconditioner.
+        let m = |r: MatRef<f64>| Mat::from_fn(n, 1, |i, _| r[(i, 0)] / a_mat[(i, i)]);
+        let tolerance = FittingAccuracy {
+            tolerance: 1e-10,
+            tolerance_type: FittingAccuracyType::Relative,
+        };
+
+        let zero_start = fgmres(&a, b.as_ref(), Some(&m), None, None, 20, 5, &tolerance, None);
+
+        let z0 = m(b.as_ref());
+        let az0 = a(z0.as_ref());
+        let seeded = fgmres(
+            &a,
+            b.as_ref(),
+            Some(&m),
+            None,
+            Some((z0.as_ref(), az0.as_ref())),
+            20,
+            5,
+            &tolerance,
+            None,
+        );
+
+        let difference = (&zero_start - &seeded).norm_max();
+        assert!(difference < 1e-12, "seeded solve differs by {difference:e}");
+        assert!((&a_mat * &seeded - &b).norm_l2() / b.norm_l2() < 1e-9);
+    }
 }

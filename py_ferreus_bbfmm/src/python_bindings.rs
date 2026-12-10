@@ -122,19 +122,18 @@ pub struct FmmParams {
 #[pymethods]
 impl FmmParams {
     #[new]
-    #[pyo3(signature=(max_points_per_cell, compression_type, epsilon, eval_chunk_size))]
+    #[pyo3(signature=(max_points_per_cell, compression_type, eval_chunk_size))]
     fn new(
         max_points_per_cell: usize,
         compression_type: M2LCompressionType,
-        epsilon: f64,
         eval_chunk_size: usize,
     ) -> PyResult<Self> {
         Ok(Self {
             inner: ferreus_bbfmm::FmmParams {
                 max_points_per_cell,
                 compression_type: compression_type.into(),
-                epsilon,
                 eval_chunk_size,
+                interpolation_order: None,
             },
         })
     }
@@ -323,7 +322,7 @@ impl FmmTree {
     #[new]
     #[pyo3(signature=(
         source_points,
-        interpolation_order,
+        accuracy,
         kernel_params,
         sparse,
         *,
@@ -335,7 +334,7 @@ impl FmmTree {
     fn new(
         py: Python<'_>,
         source_points: Py<PyAny>,
-        interpolation_order: usize,
+        accuracy: f64,
         kernel_params: KernelParams,
         sparse: bool,
         extents: Option<PyReadonlyArray1<'_, f64>>,
@@ -407,7 +406,7 @@ impl FmmTree {
         let inner = py.detach(|| {
             ferreus_rbf_utils::FmmTree::new_with_targets(
                 source_points_mat,
-                interpolation_order,
+                accuracy,
                 kernel_params.inner,
                 sparse,
                 extents_vec,

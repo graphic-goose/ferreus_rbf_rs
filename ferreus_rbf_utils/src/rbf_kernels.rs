@@ -17,7 +17,7 @@ use crate::{
     utils::{distance_sq, fill_diff_and_distance_sq, scale_in_place},
 };
 use faer::RowRef;
-use ferreus_bbfmm::KernelFunction;
+use ferreus_bbfmm::{Homogeneity, KernelFunction};
 use std::marker::PhantomData;
 
 /// Linear RBF kernel with `phi(r) = -r`.
@@ -32,6 +32,11 @@ impl LinearRbfKernel {
 }
 
 impl KernelFunction for LinearRbfKernel {
+    #[inline(always)]
+    fn homogeneity(&self) -> Option<Homogeneity> {
+        Some(Homogeneity::Homogeneous { degree: 1 })
+    }
+
     #[inline(always)]
     fn evaluate(&self, target: RowRef<f64>, source: RowRef<f64>) -> f64 {
         let r = crate::get_distance(target, source);
@@ -80,6 +85,11 @@ impl ThinPlateSplineRbfKernel {
 
 impl KernelFunction for ThinPlateSplineRbfKernel {
     #[inline(always)]
+    fn homogeneity(&self) -> Option<Homogeneity> {
+        Some(Homogeneity::LogHomogeneous { degree: 2 })
+    }
+
+    #[inline(always)]
     fn evaluate(&self, target: RowRef<f64>, source: RowRef<f64>) -> f64 {
         let r = crate::get_distance(target, source);
         self.phi(r)
@@ -125,6 +135,11 @@ impl CubicRbfKernel {
 }
 
 impl KernelFunction for CubicRbfKernel {
+    #[inline(always)]
+    fn homogeneity(&self) -> Option<Homogeneity> {
+        Some(Homogeneity::Homogeneous { degree: 3 })
+    }
+
     #[inline(always)]
     fn evaluate(&self, target: RowRef<f64>, source: RowRef<f64>) -> f64 {
         let r = crate::get_distance(target, source);
@@ -230,13 +245,16 @@ impl<S: SpheroidalSpec> SpheroidalRbfKernel<S> {
     pub fn new(base_range: f64, partial_sill: f64) -> Self {
         let c = S::constants();
         let s = c.range_scaling / base_range;
+        let (s2, ip2) = (s * s, c.inflexion_point * c.inflexion_point);
+        let near_slope = partial_sill * c.linear_slope * s;
+        let far_coef = partial_sill * c.inv_y_intercept;
         Self {
             base_range,
             partial_sill,
-            s2: s * s,
-            ip2: c.inflexion_point * c.inflexion_point,
-            near_slope: partial_sill * c.linear_slope * s,
-            far_coef: partial_sill * c.inv_y_intercept,
+            s2,
+            ip2,
+            near_slope,
+            far_coef,
             _spec: PhantomData,
         }
     }
@@ -245,14 +263,24 @@ impl<S: SpheroidalSpec> SpheroidalRbfKernel<S> {
     pub fn eval_r2(&self, r2: f64) -> f64 {
         let sr2 = self.s2 * r2;
         if sr2 <= self.ip2 {
-            // near: partial_sill - near_slope * r
-            let r = r2.sqrt();
-            self.partial_sill - self.near_slope * r
+            self.eval_near_r2(r2)
         } else {
-            // far: far_coef / (t^POW * sqrt(t)),  t = 1 + (s r)^2
-            let t = 1.0 + sr2;
-            self.far_coef / (t.powi(S::POW) * t.sqrt())
+            self.eval_far_r2(r2)
         }
+    }
+
+    /// Near branch: partial_sill - near_slope * r
+    #[inline(always)]
+    fn eval_near_r2(&self, r2: f64) -> f64 {
+        let r = r2.sqrt();
+        self.partial_sill - self.near_slope * r
+    }
+
+    /// Far branch: far_coef / (t^POW * sqrt(t)),  t = 1 + (s r)^2
+    #[inline(always)]
+    fn eval_far_r2(&self, r2: f64) -> f64 {
+        let t = 1.0 + self.s2 * r2;
+        self.far_coef / (t.powi(S::POW) * t.sqrt())
     }
 
     #[inline(always)]
@@ -263,10 +291,71 @@ impl<S: SpheroidalSpec> SpheroidalRbfKernel<S> {
 }
 
 impl<S: SpheroidalSpec> KernelFunction for SpheroidalRbfKernel<S> {
+    /// The near and far branches join at [`KernelFunction::breakpoint`].
+    const PIECEWISE: bool = true;
+
     #[inline(always)]
     fn evaluate(&self, target: RowRef<f64>, source: RowRef<f64>) -> f64 {
         let r2 = distance_sq(target, source);
         self.eval_r2(r2)
+    }
+
+    /// The near (linear) and far (IMQ) branches. At the coarsest interaction
+    /// level only the far branch applies, but the near branch is the least accurate.
+    #[inline(always)]
+    fn num_branches(&self) -> usize {
+        2
+    }
+
+    #[inline(always)]
+    fn evaluate_branch(&self, branch: usize, target: RowRef<f64>, source: RowRef<f64>) -> f64 {
+        let r2 = distance_sq(target, source);
+        match branch {
+            0 => self.eval_near_r2(r2),
+            _ => self.eval_far_r2(r2),
+        }
+    }
+
+    /// The join of the near and far branches: the scaled inflexion point.
+    #[inline(always)]
+    fn breakpoint(&self) -> f64 {
+        (self.ip2 / self.s2).sqrt()
+    }
+
+    #[inline(always)]
+    fn evaluate_correction(&self, target: RowRef<f64>, source: RowRef<f64>) -> f64 {
+        let r2 = distance_sq(target, source);
+        if self.s2 * r2 <= self.ip2 {
+            self.eval_near_r2(r2) - self.eval_far_r2(r2)
+        } else {
+            0.0
+        }
+    }
+
+    #[inline(always)]
+    fn evaluate_correction_value_gradient(
+        &self,
+        target: RowRef<f64>,
+        source: RowRef<f64>,
+        gradient_out: &mut [f64],
+    ) -> Option<f64> {
+        let r2 = fill_diff_and_distance_sq(target, source, gradient_out);
+        let sr2 = self.s2 * r2;
+        if sr2 > self.ip2 || r2 <= f64::EPSILON {
+            gradient_out.fill(0.0);
+            return Some(if sr2 > self.ip2 {
+                0.0
+            } else {
+                self.eval_near_r2(r2) - self.eval_far_r2(r2)
+            });
+        }
+        // Radial derivative over r of the near branch minus that of the far branch.
+        let p = S::POW as f64 + 0.5;
+        let far_value = self.eval_far_r2(r2);
+        let near = -self.near_slope / r2.sqrt();
+        let far = -2.0 * p * self.s2 * far_value / (1.0 + sr2);
+        scale_in_place(gradient_out, near - far);
+        Some(self.eval_near_r2(r2) - far_value)
     }
 
     #[inline(always)]
@@ -291,12 +380,13 @@ impl<S: SpheroidalSpec> KernelFunction for SpheroidalRbfKernel<S> {
             return Some(self.eval_r2(r2));
         }
 
-        let t = 1.0 + sr2;
+        // The far branch is far_coef * t^-p with t = 1 + (s r)^2, so its radial
+        // derivative over r is -2 p s^2 times the value over t.
         let p = S::POW as f64 + 0.5;
-        let denom = t.powf(p + 1.0);
-        let factor = -2.0 * p * self.s2 * self.far_coef / denom;
+        let value = self.eval_far_r2(r2);
+        let factor = -2.0 * p * self.s2 * value / (1.0 + sr2);
         scale_in_place(gradient_out, factor);
-        Some(self.eval_r2(r2))
+        Some(value)
     }
 }
 

@@ -61,10 +61,10 @@
 //! let source_points = Arc::new(Mat::from_fn(num_points, dim, |_, _| rng.random_range(-1.0..1.0)));
 //! let weights = Mat::from_fn(num_points, num_rhs, |_, _| rng.random_range(0.0..1.0));
 //!
-//! // Interpolation order defines the number of Chebyshev nodes in each dimension
-//! // used in the far-field approximation
-//! // A higher interpolation order is more accurate, but takes longer to compute
-//! let interpolation_order = 7;
+//! // Accuracy of the far-field approximation. The interpolation order (the number of
+//! // Chebyshev nodes in each dimension) is chosen to meet it
+//! // A smaller value is more accurate, but takes longer to compute
+//! let accuracy = 1e-6;
 //!
 //! // No need to store empty leaves for fast matrix-vector product
 //! let sparse_tree = true;
@@ -72,7 +72,7 @@
 //! // Create a new tree
 //! let mut tree = FmmTree::new(
 //!     source_points.clone(),
-//!     interpolation_order,
+//!     accuracy,
 //!     kernel,
 //!     sparse_tree,
 //!     None,
@@ -155,10 +155,10 @@
 //! let source_points = Arc::new(Mat::from_fn(num_points, dim, |_, _| rng.random_range(-1.0..1.0)));
 //! let weights = Mat::from_fn(num_points, num_rhs, |_, _| rng.random_range(0.0..1.0));
 //!
-//! // Interpolation order defines the number of Chebyshev nodes in each dimension
-//! // used in the far-field approximation
-//! // A higher interpolation order is more accurate, but takes longer to compute
-//! let interpolation_order = 7;
+//! // Accuracy of the far-field approximation. The interpolation order (the number of
+//! // Chebyshev nodes in each dimension) is chosen to meet it
+//! // A smaller value is more accurate, but takes longer to compute
+//! let accuracy = 1e-6;
 //!
 //! // No need to store empty leaves for fast matrix-vector product
 //! let sparse_tree = true;
@@ -166,7 +166,7 @@
 //! // Create a new tree
 //! let mut tree = FmmTree::new(
 //!     source_points.clone(),
-//!     interpolation_order,
+//!     accuracy,
 //!     kernel,
 //!     sparse_tree,
 //!     None,
@@ -221,7 +221,7 @@
 //! let source_points = Arc::new(Mat::from_fn(num_points, dim, |_, _| rng.random_range(-1.0..1.0)));
 //! let weights = Mat::from_fn(num_points, num_rhs, |_, _| rng.random_range(0.0..1.0));
 //!
-//! let interpolation_order = 7;
+//! let accuracy = 1e-6;
 //!
 //! // Store empty leaves for general RBF evaluation
 //! let sparse_tree = false;
@@ -233,14 +233,14 @@
 //! let params = FmmParams{
 //!     max_points_per_cell: 256,
 //!     compression_type: M2LCompressionType::ACA,
-//!     epsilon: 10f64.powi(-(interpolation_order as i32)),
 //!     eval_chunk_size: 1024,
+//!     interpolation_order: None,
 //! };
 //!
 //! // Create a new tree
 //! let mut tree = FmmTree::new(
 //!     source_points,
-//!     interpolation_order,
+//!     accuracy,
 //!     kernel,
 //!     sparse_tree,
 //!     Some(extents),
@@ -302,7 +302,11 @@ mod utils;
 
 #[doc(inline)]
 pub use {
-    bbfmm::{FmmError, FmmParams, FmmTree, M2LCompressionType},
+    bbfmm::{
+        FmmError, FmmParams, FmmTree, M2LCompressionType,
+        interpolation_error_for_order,
+        interpolation_order_for_accuracy,
+    },
     evaluation_targets::{EvaluationTargets, TargetGrid},
-    traits::KernelFunction,
+    traits::{Homogeneity, KernelFunction},
 };
