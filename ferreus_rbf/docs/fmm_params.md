@@ -20,15 +20,16 @@ By default (`accuracy` is `None`) the order used for fitting is measured, not pr
 the solver's first matrix-vector product is compared with direct sums at 300 sampled
 points, and the order is the lowest expected to keep that error within the fitting
 tolerance / 10. The order is then checked at that value and raised one step at a time
-while each step at least halves the error. Evaluators reuse the fitted order; a model
-without one (solved directly, or saved by an earlier version) evaluates with an accuracy
-of the fitting tolerance / 100. Both are in the units of the data values (a relative tolerance is
+while each step at least halves the error. Evaluators use the higher of the fitted
+order and the order for an accuracy of the fitting tolerance / 100; a model without a fitted
+order (solved directly, or saved by an earlier version) evaluates with that accuracy alone.
+Both are in the units of the data values (a relative tolerance is
 scaled by the root mean square of the data values). Setting `accuracy` chooses the
 order from the kernel's interpolation error alone, for fitting and evaluation; an
 accuracy that is too loose may stall solver convergence.
 
 ### Default Values
-- `accuracy`: `None` (fitting order measured and reused for evaluation)
+- `accuracy`: `None` (fitting order measured; evaluation uses at least that order)
 - `max_points_per_cell`: [`SizePolicy::Auto`](crate::config::SizePolicy::Auto)
 - `compression_type`: [`FmmCompressionType::ACA`]
 - `eval_chunk_size`: `1024`

@@ -343,6 +343,7 @@ fn evaluate_direct_typed<K: KernelFunction + KernelFromParams + Sync, const WITH
     target_points: MatRef<f64>,
     source_points: MatRef<f64>,
     weights: MatRef<f64>,
+    gradient_weights: Option<MatRef<f64>>,
     params: &KernelParams,
     batch_size: usize,
 ) -> Result<(Mat<f64>, Option<Mat<f64>>), ferreus_bbfmm::FmmError> {
@@ -363,6 +364,13 @@ fn evaluate_direct_typed<K: KernelFunction + KernelFromParams + Sync, const WITH
         source_points.nrows(),
         "Source/weight count mismatch"
     );
+    if let Some(gradient_weights) = gradient_weights {
+        assert_eq!(
+            gradient_weights.shape(),
+            (weights.nrows(), weights.ncols() * dims),
+            "Gradient weights must have shape (N, K x D)"
+        );
+    }
     let mut values = Mat::zeros(target_points.nrows(), weights.ncols());
     let mut gradients =
         WITH_GRADS.then(|| Mat::zeros(target_points.nrows(), weights.ncols() * dims));
@@ -376,6 +384,7 @@ fn evaluate_direct_typed<K: KernelFunction + KernelFromParams + Sync, const WITH
                           mut values: MatMut<f64>,
                           mut gradients: Option<MatMut<f64>>| {
         let mut gradient = [0.0; 3];
+        let mut hessian = [0.0; 9];
         let mut value_sums = vec![NeumaierSum::default(); nrhs];
         let mut gradient_sums =
             vec![NeumaierSum::default(); if WITH_GRADS { nrhs * dims } else { 0 }];
@@ -385,12 +394,20 @@ fn evaluate_direct_typed<K: KernelFunction + KernelFromParams + Sync, const WITH
             gradient_sums.fill(NeumaierSum::default());
             for j in 0..source_points.nrows() {
                 let source = source_points.row(j);
-                let value = if WITH_GRADS {
-                    kernel
+                // A gradient weight needs one more derivative of the kernel than a weight.
+                let value = match (gradient_weights.is_some(), WITH_GRADS) {
+                    (false, false) => kernel.evaluate(target, source),
+                    (false, true) | (true, false) => kernel
                         .evaluate_value_gradient(target, source, &mut gradient[..dims])
-                        .ok_or(ferreus_bbfmm::FmmError::KernelDoesNotSupportGradients)?
-                } else {
-                    kernel.evaluate(target, source)
+                        .ok_or(ferreus_bbfmm::FmmError::KernelDoesNotSupportGradients)?,
+                    (true, true) => kernel
+                        .evaluate_value_gradient_hessian(
+                            target,
+                            source,
+                            &mut gradient[..dims],
+                            &mut hessian[..dims * dims],
+                        )
+                        .ok_or(ferreus_bbfmm::FmmError::KernelDoesNotSupportHessians)?,
                 };
                 for rhs in 0..nrhs {
                     let weight = weights[(j, rhs)];
@@ -398,6 +415,18 @@ fn evaluate_direct_typed<K: KernelFunction + KernelFromParams + Sync, const WITH
                     if WITH_GRADS {
                         for d in 0..dims {
                             gradient_sums[rhs * dims + d].add(weight * gradient[d]);
+                        }
+                    }
+                    if let Some(gradient_weights) = gradient_weights {
+                        for d in 0..dims {
+                            let gradient_weight = gradient_weights[(j, rhs * dims + d)];
+                            value_sums[rhs].add(-gradient_weight * gradient[d]);
+                            if WITH_GRADS {
+                                for a in 0..dims {
+                                    gradient_sums[rhs * dims + a]
+                                        .add(-gradient_weight * hessian[a * dims + d]);
+                                }
+                            }
                         }
                     }
                 }
@@ -451,10 +480,16 @@ fn evaluate_direct_typed<K: KernelFunction + KernelFromParams + Sync, const WITH
 }
 
 /// Builds a symmetric kernel matrix using a typed kernel function, adding a nugget on the diagonal.
+///
+/// `axes` is empty when every row is the value at its point. Otherwise it gives, for each
+/// row, the axis along which the row is the derivative at its point, or `None` for a
+/// value. A derivative row differentiates the kernel once: along its axis as a target,
+/// and against it as a source. The nugget applies to values only.
 #[inline(always)]
 pub fn get_a_matrix_symmetric_solver_typed<K>(
     target_points: &Mat<f64>,
     source_points: &Mat<f64>,
+    axes: &[Option<usize>],
     kernel_function: &K,
     nugget: &f64,
 ) -> Mat<f64>
@@ -465,6 +500,46 @@ where
     let n = source_points.nrows();
 
     let mut a_matrix = Mat::<f64>::zeros(m, n);
+
+    if !axes.is_empty() {
+        let dims = source_points.ncols();
+        let (mut gradient, mut hessian) = ([0.0; 3], [0.0; 9]);
+
+        for j in 0..n {
+            let source_row = source_points.row(j);
+
+            for i in j..m {
+                let target_row = target_points.row(i);
+                let k_val = match (axes[i], axes[j]) {
+                    (None, None) => {
+                        let diagonal = if i == j { *nugget } else { 0.0 };
+                        kernel_function.evaluate(target_row, source_row) + diagonal
+                    }
+                    (target_axis, source_axis) => {
+                        kernel_function
+                            .evaluate_value_gradient_hessian(
+                                target_row,
+                                source_row,
+                                &mut gradient[..dims],
+                                &mut hessian[..dims * dims],
+                            )
+                            .expect("kernel does not support gradient points");
+                        match (target_axis, source_axis) {
+                            (Some(a), Some(b)) => -hessian[a * dims + b],
+                            (Some(a), None) => gradient[a],
+                            (None, Some(b)) => -gradient[b],
+                            (None, None) => unreachable!(),
+                        }
+                    }
+                };
+
+                a_matrix[(i, j)] = k_val;
+                a_matrix[(j, i)] = k_val;
+            }
+        }
+
+        return a_matrix;
+    }
 
     for j in 0..n {
         let source_row = source_points.row(j);
@@ -619,11 +694,31 @@ macro_rules! for_each_kernel {
                 }
             }
 
-            /// Sets the source weights for the underlying FMM tree.
+            /// Sets the source weights, and optionally gradient weights, for the underlying
+            /// FMM tree, see [`ferreus_bbfmm::FmmTree::set_weights`].
             #[inline]
-            pub fn set_weights(&mut self, w: faer::MatRef<'_, f64>) {
+            pub fn set_weights(
+                &mut self,
+                w: faer::MatRef<'_, f64>,
+                gradient_weights: Option<faer::MatRef<'_, f64>>,
+            ) -> Result<(), ferreus_bbfmm::FmmError> {
                 match self {
-                    $( Self::$V(t) => t.set_weights(w), )*
+                    $( Self::$V(t) => t.set_weights(w, gradient_weights), )*
+                }
+            }
+
+            /// Evaluates values at one set of targets and gradients at another, see
+            /// [`ferreus_bbfmm::FmmTree::evaluate_values_and_gradients`].
+            #[inline]
+            pub fn evaluate_values_and_gradients(
+                &mut self,
+                w: faer::MatRef<'_, f64>,
+                gradient_weights: Option<faer::MatRef<'_, f64>>,
+                value_targets: faer::MatRef<f64>,
+                gradient_targets: faer::MatRef<f64>,
+            ) -> Result<(Mat<f64>, Mat<f64>), ferreus_bbfmm::FmmError> {
+                match self {
+                    $( Self::$V(t) => t.evaluate_values_and_gradients(w, gradient_weights, value_targets, gradient_targets), )*
                 }
             }
 
@@ -640,10 +735,11 @@ macro_rules! for_each_kernel {
             pub fn evaluate(
                 &mut self,
                 w: faer::MatRef<'_, f64>,
+                gradient_weights: Option<faer::MatRef<'_, f64>>,
                 x: faer::MatRef<f64>,
             ) -> Result<Mat<f64>, ferreus_bbfmm::FmmError> {
                 match self {
-                    $( Self::$V(t) => t.evaluate(w, x), )*
+                    $( Self::$V(t) => t.evaluate(w, gradient_weights, x), )*
                 }
             }
 
@@ -652,10 +748,11 @@ macro_rules! for_each_kernel {
             pub fn evaluate_with_gradients(
                 &mut self,
                 w: faer::MatRef<'_, f64>,
+                gradient_weights: Option<faer::MatRef<'_, f64>>,
                 x: faer::MatRef<f64>,
             ) -> Result<(Mat<f64>, Mat<f64>), ferreus_bbfmm::FmmError> {
                 match self {
-                    $( Self::$V(t) => t.evaluate_with_gradients(w, x), )*
+                    $( Self::$V(t) => t.evaluate_with_gradients(w, gradient_weights, x), )*
                 }
             }
 
@@ -664,10 +761,11 @@ macro_rules! for_each_kernel {
             pub fn evaluate_leaves(
                 &mut self,
                 w: faer::MatRef<'_, f64>,
+                gradient_weights: Option<faer::MatRef<'_, f64>>,
                 x: faer::MatRef<f64>,
             ) -> Result<Mat<f64>, ferreus_bbfmm::FmmError> {
                 match self {
-                    $( Self::$V(t) => t.evaluate_leaves(w, x), )*
+                    $( Self::$V(t) => t.evaluate_leaves(w, gradient_weights, x), )*
                 }
             }
 
@@ -676,10 +774,11 @@ macro_rules! for_each_kernel {
             pub fn evaluate_leaves_with_gradients(
                 &mut self,
                 w: faer::MatRef<'_, f64>,
+                gradient_weights: Option<faer::MatRef<'_, f64>>,
                 x: faer::MatRef<f64>,
             ) -> Result<(Mat<f64>, Mat<f64>), ferreus_bbfmm::FmmError> {
                 match self {
-                    $( Self::$V(t) => t.evaluate_leaves_with_gradients(w, x), )*
+                    $( Self::$V(t) => t.evaluate_leaves_with_gradients(w, gradient_weights, x), )*
                 }
             }
 
@@ -689,31 +788,51 @@ macro_rules! for_each_kernel {
             }
 
             /// Evaluate a regular grid without a full coordinate matrix.
-            pub fn evaluate_grid(&mut self, w: faer::MatRef<'_, f64>, grid: &ferreus_bbfmm::TargetGrid)
+            pub fn evaluate_grid(
+                &mut self,
+                w: faer::MatRef<'_, f64>,
+                gradient_weights: Option<faer::MatRef<'_, f64>>,
+                grid: &ferreus_bbfmm::TargetGrid,
+            )
                 -> Result<Mat<f64>, ferreus_bbfmm::FmmError>
             {
-                match self { $( Self::$V(t) => t.evaluate_grid(w, grid), )* }
+                match self { $( Self::$V(t) => t.evaluate_grid(w, gradient_weights, grid), )* }
             }
 
             /// Evaluate a regular grid without a full coordinate matrix.
-            pub fn evaluate_grid_with_gradients(&mut self, w: faer::MatRef<'_, f64>, grid: &ferreus_bbfmm::TargetGrid)
+            pub fn evaluate_grid_with_gradients(
+                &mut self,
+                w: faer::MatRef<'_, f64>,
+                gradient_weights: Option<faer::MatRef<'_, f64>>,
+                grid: &ferreus_bbfmm::TargetGrid,
+            )
                 -> Result<(Mat<f64>, Mat<f64>), ferreus_bbfmm::FmmError>
             {
-                match self { $( Self::$V(t) => t.evaluate_grid_with_gradients(w, grid), )* }
+                match self { $( Self::$V(t) => t.evaluate_grid_with_gradients(w, gradient_weights, grid), )* }
             }
 
             /// Evaluate a regular grid without a full coordinate matrix.
-            pub fn evaluate_grid_leaves(&mut self, w: faer::MatRef<'_, f64>, grid: &ferreus_bbfmm::TargetGrid)
+            pub fn evaluate_grid_leaves(
+                &mut self,
+                w: faer::MatRef<'_, f64>,
+                gradient_weights: Option<faer::MatRef<'_, f64>>,
+                grid: &ferreus_bbfmm::TargetGrid,
+            )
                 -> Result<Mat<f64>, ferreus_bbfmm::FmmError>
             {
-                match self { $( Self::$V(t) => t.evaluate_grid_leaves(w, grid), )* }
+                match self { $( Self::$V(t) => t.evaluate_grid_leaves(w, gradient_weights, grid), )* }
             }
 
             /// Evaluate a regular grid without a full coordinate matrix.
-            pub fn evaluate_grid_leaves_with_gradients(&mut self, w: faer::MatRef<'_, f64>, grid: &ferreus_bbfmm::TargetGrid)
+            pub fn evaluate_grid_leaves_with_gradients(
+                &mut self,
+                w: faer::MatRef<'_, f64>,
+                gradient_weights: Option<faer::MatRef<'_, f64>>,
+                grid: &ferreus_bbfmm::TargetGrid,
+            )
                 -> Result<(Mat<f64>, Mat<f64>), ferreus_bbfmm::FmmError>
             {
-                match self { $( Self::$V(t) => t.evaluate_grid_leaves_with_gradients(w, grid), )* }
+                match self { $( Self::$V(t) => t.evaluate_grid_leaves_with_gradients(w, gradient_weights, grid), )* }
             }
 
             /// Returns the source points used to build the FMM tree.
@@ -723,16 +842,29 @@ macro_rules! for_each_kernel {
                     $( Self::$V(t) => &t.source_points, )*
                 }
             }
+
+            /// Returns a shared handle to the source points used to build the FMM tree,
+            /// which does not borrow the tree, so that they can be passed back to it as
+            /// targets without copying them.
+            #[inline]
+            pub fn shared_source_points(&self) -> std::sync::Arc<faer::Mat<f64>> {
+                match self {
+                    $( Self::$V(t) => t.source_points.clone(), )*
+                }
+            }
         }
 
         /// Evaluates weighted kernel sums directly, optionally returning gradients.
         /// Selects the concrete kernel once; the typed helper owns all batching
         /// and parallelism. `batch_size` must be positive. Gradient columns are
-        /// grouped by right-hand side, then coordinate.
+        /// grouped by right-hand side, then coordinate. Optional `gradient_weights`,
+        /// with the same column layout, are as for
+        /// [`ferreus_bbfmm::FmmTree::set_weights`].
         pub fn evaluate_direct(
             target_points: MatRef<f64>,
             source_points: MatRef<f64>,
             weights: MatRef<f64>,
+            gradient_weights: Option<MatRef<f64>>,
             params: &KernelParams,
             with_gradients: bool,
             batch_size: usize,
@@ -742,11 +874,13 @@ macro_rules! for_each_kernel {
                     KernelType::$V => {
                         if with_gradients {
                             crate::utils::evaluate_direct_typed::<$Kty, true>(
-                                target_points, source_points, weights, params, batch_size,
+                                target_points, source_points, weights, gradient_weights,
+                                params, batch_size,
                             )
                         } else {
                             crate::utils::evaluate_direct_typed::<$Kty, false>(
-                                target_points, source_points, weights, params, batch_size,
+                                target_points, source_points, weights, gradient_weights,
+                                params, batch_size,
                             )
                         }
                     }
@@ -774,10 +908,13 @@ macro_rules! for_each_kernel {
         }
 
         /// Builds a symmetric kernel matrix with a nugget term on the diagonal.
+        /// `axes` is empty unless some rows are derivatives, see
+        /// `get_a_matrix_symmetric_solver_typed`.
         #[inline(always)]
         pub fn get_a_matrix_symmetric_solver(
             target_points: &Mat<f64>,
             source_points: &Mat<f64>,
+            axes: &[Option<usize>],
             params: &crate::KernelParams,
             nugget: &f64,
         ) -> Mat<f64> {
@@ -790,6 +927,7 @@ macro_rules! for_each_kernel {
                         crate::utils::get_a_matrix_symmetric_solver_typed(
                             target_points,
                             source_points,
+                            axes,
                             &k,
                             &nugget
                         )

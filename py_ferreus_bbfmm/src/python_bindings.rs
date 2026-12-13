@@ -422,7 +422,9 @@ impl FmmTree {
         let w = numpy_to_matref(py, &weights).map_err(|_| {
             pyo3::exceptions::PyTypeError::new_err("Expected 1D/2D float64 for weights")
         })?;
-        self.inner.set_weights(w);
+        self.inner
+            .set_weights(w, None)
+            .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))?;
         Ok(())
     }
 
@@ -447,7 +449,7 @@ impl FmmTree {
                 pyo3::exceptions::PyTypeError::new_err("Expected 1D/2D float64 for target_points")
             })?
             .to_owned();
-        let target_values = self.inner.evaluate(w, x.as_mat_ref()).map_err(|err| {
+        let target_values = self.inner.evaluate(w, None, x.as_mat_ref()).map_err(|err| {
             let msg = match err {
                 FmmError::PointOutsideTree { point_index } => format!(
                     "FMM evaluation failed: target point at row {} lies outside the tree extents",
@@ -456,6 +458,9 @@ impl FmmTree {
                 FmmError::InvalidTargets(reason) => reason.to_owned(),
                 FmmError::KernelDoesNotSupportGradients => {
                     "FMM evaluation failed: gradient evaluation requested but kernel does not support gradients".to_string()
+                }
+                FmmError::KernelDoesNotSupportHessians => {
+                    "FMM evaluation failed: gradient weights given but kernel does not support Hessians".to_string()
                 }
             };
             pyo3::exceptions::PyValueError::new_err(msg)
@@ -478,7 +483,7 @@ impl FmmTree {
                 pyo3::exceptions::PyTypeError::new_err("Expected 1D/2D float64 for target_points")
             })?
             .to_owned();
-        let (target_values, gradients) = self.inner.evaluate_with_gradients(w, x.as_mat_ref()).map_err(|err| {
+        let (target_values, gradients) = self.inner.evaluate_with_gradients(w, None, x.as_mat_ref()).map_err(|err| {
             let msg = match err {
                 FmmError::PointOutsideTree { point_index } => format!(
                     "FMM evaluation failed: target point at row {} lies outside the tree extents",
@@ -487,6 +492,9 @@ impl FmmTree {
                 FmmError::InvalidTargets(reason) => reason.to_owned(),
                 FmmError::KernelDoesNotSupportGradients => {
                     "FMM evaluation failed: gradient evaluation requested but kernel does not support gradients".to_string()
+                }
+                FmmError::KernelDoesNotSupportHessians => {
+                    "FMM evaluation failed: gradient weights given but kernel does not support Hessians".to_string()
                 }
             };
             pyo3::exceptions::PyValueError::new_err(msg)
@@ -513,7 +521,7 @@ impl FmmTree {
             })?
             .to_owned();
         let target_points = self.inner
-            .evaluate_leaves(w, x.as_mat_ref())
+            .evaluate_leaves(w, None, x.as_mat_ref())
             .map_err(|err| {
                 let msg = match err {
                     FmmError::PointOutsideTree { point_index } => format!(
@@ -524,6 +532,9 @@ impl FmmTree {
                 FmmError::KernelDoesNotSupportGradients => {
                         "FMM leaf evaluation failed: gradient evaluation requested but kernel does not support gradients".to_string()
                     }
+                FmmError::KernelDoesNotSupportHessians => {
+                    "FMM evaluation failed: gradient weights given but kernel does not support Hessians".to_string()
+                }
                 };
                 pyo3::exceptions::PyValueError::new_err(msg)
             })?;
@@ -545,7 +556,7 @@ impl FmmTree {
                 pyo3::exceptions::PyTypeError::new_err("Expected 1D/2D float64 for target_points")
             })?
             .to_owned();
-        let (target_values, gradients) = self.inner.evaluate_leaves_with_gradients(w, x.as_mat_ref()).map_err(|err| {
+        let (target_values, gradients) = self.inner.evaluate_leaves_with_gradients(w, None, x.as_mat_ref()).map_err(|err| {
             let msg = match err {
                 FmmError::PointOutsideTree { point_index } => format!(
                     "FMM evaluation failed: target point at row {} lies outside the tree extents",
@@ -554,6 +565,9 @@ impl FmmTree {
                 FmmError::InvalidTargets(reason) => reason.to_owned(),
                 FmmError::KernelDoesNotSupportGradients => {
                     "FMM evaluation failed: gradient evaluation requested but kernel does not support gradients".to_string()
+                }
+                FmmError::KernelDoesNotSupportHessians => {
+                    "FMM evaluation failed: gradient weights given but kernel does not support Hessians".to_string()
                 }
             };
             pyo3::exceptions::PyValueError::new_err(msg)
@@ -575,7 +589,7 @@ impl FmmTree {
         let definition = &grid.inner;
         let w = numpy_to_matref(py, &weights).map_err(pyo3::exceptions::PyTypeError::new_err)?;
         let values = py
-            .detach(|| self.inner.evaluate_grid(w, definition))
+            .detach(|| self.inner.evaluate_grid(w, None, definition))
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
         grid_values_to_numpy(py, &values, definition.shape())
     }
@@ -591,7 +605,7 @@ impl FmmTree {
         let definition = &grid.inner;
         let w = numpy_to_matref(py, &weights).map_err(pyo3::exceptions::PyTypeError::new_err)?;
         let (values, gradients) = py
-            .detach(|| self.inner.evaluate_grid_with_gradients(w, definition))
+            .detach(|| self.inner.evaluate_grid_with_gradients(w, None, definition))
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
         Ok((
             grid_values_to_numpy(py, &values, definition.shape())?,
@@ -610,7 +624,7 @@ impl FmmTree {
         let definition = &grid.inner;
         let w = numpy_to_matref(py, &weights).map_err(pyo3::exceptions::PyTypeError::new_err)?;
         let values = py
-            .detach(|| self.inner.evaluate_grid_leaves(w, definition))
+            .detach(|| self.inner.evaluate_grid_leaves(w, None, definition))
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
         grid_values_to_numpy(py, &values, definition.shape())
     }
@@ -628,7 +642,7 @@ impl FmmTree {
         let (values, gradients) = py
             .detach(|| {
                 self.inner
-                    .evaluate_grid_leaves_with_gradients(w, definition)
+                    .evaluate_grid_leaves_with_gradients(w, None, definition)
             })
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
         Ok((

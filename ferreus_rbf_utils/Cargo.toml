@@ -1,6 +1,6 @@
 [package]
 name = "ferreus_rbf_utils"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 authors = ["Daniel Owen <daniel.owen@live.com.au>"]
 description = "Helper utilities for the ferreus_rbf crate"
@@ -17,7 +17,7 @@ crate-type = ["lib"]
 rayon.workspace = true
 faer.workspace = true
 serde = { version = "1.0.228", features = ["derive", "rc"] }
-ferreus_bbfmm = {path = "../ferreus_bbfmm", version = "0.3.0"}
+ferreus_bbfmm = {path = "../ferreus_bbfmm", version = "0.4.0"}
 
 [profile.dev.package.faer]
 opt-level = 3

@@ -266,6 +266,7 @@ impl Mesh {
     sampling_transform=None,
     gradient_fn=None,
     cluster_method=ClusterMethod::CurvatureWeighted,
+    refinement_passes=None,
     boundary_closure=BoundaryClosure::None,
     progress_callback=None,
 ))]
@@ -279,6 +280,7 @@ pub fn build_isosurface(
     sampling_transform: Option<PyReadonlyArray2<'_, f64>>,
     gradient_fn: Option<Py<PyAny>>,
     cluster_method: ClusterMethod,
+    refinement_passes: Option<usize>,
     boundary_closure: BoundaryClosure,
     progress_callback: Option<Py<Progress>>,
 ) -> PyResult<Mesh> {
@@ -363,20 +365,29 @@ pub fn build_isosurface(
         .as_mut()
         .map(|f| f as &mut dyn FnMut(MatRef<f64>) -> (Mat<f64>, Mat<f64>));
 
-    let inner = ferreus_rmt::build_isosurface(
+    let mut builder = ferreus_rmt::IsosurfaceBuilder::new(
         seed_points_mat,
         extents_slice,
         resolution,
-        sampling_transform
-            .as_ref()
-            .map(|transform| transform.as_ref()),
-        isovalue,
         &mut py_surface_fn,
-        gradient_fn_ref,
-        cluster_method.into(),
-        boundary_closure.into(),
-        progress_sink.as_deref(),
-    );
+    )
+    .cluster_method(cluster_method.into())
+    .boundary_closure(boundary_closure.into());
+
+    if let Some(refinement_passes) = refinement_passes {
+        builder = builder.refinement_passes(refinement_passes);
+    }
+    if let Some(transform) = sampling_transform.as_ref() {
+        builder = builder.sampling_transform(transform.as_ref());
+    }
+    if let Some(gradient_fn) = gradient_fn_ref {
+        builder = builder.gradient_fn(gradient_fn);
+    }
+    if let Some(sink) = progress_sink.as_deref() {
+        builder = builder.progress_callback(sink);
+    }
+
+    let inner = builder.build(isovalue);
 
     Ok(Mesh { inner })
 }
@@ -392,6 +403,7 @@ pub fn build_isosurface(
     sampling_transform=None,
     gradient_fn=None,
     cluster_method=ClusterMethod::CurvatureWeighted,
+    refinement_passes=None,
     boundary_closure=BoundaryClosure::None,
     progress_callback=None
 ))]
@@ -405,6 +417,7 @@ pub fn build_isosurfaces<'py>(
     sampling_transform: Option<PyReadonlyArray2<'_, f64>>,
     gradient_fn: Option<Py<PyAny>>,
     cluster_method: Option<ClusterMethod>,
+    refinement_passes: Option<usize>,
     boundary_closure: Option<BoundaryClosure>,
     progress_callback: Option<Py<Progress>>,
 ) -> PyResult<Bound<'py, PyList>> {
@@ -500,20 +513,29 @@ pub fn build_isosurfaces<'py>(
         .as_mut()
         .map(|f| f as &mut dyn FnMut(MatRef<f64>) -> (Mat<f64>, Mat<f64>));
 
-    let meshes = ferreus_rmt::build_isosurfaces(
+    let mut builder = ferreus_rmt::IsosurfaceBuilder::new(
         seed_points_mat,
         extents_slice,
         resolution,
-        sampling_transform
-            .as_ref()
-            .map(|transform| transform.as_ref()),
-        isovalues,
         &mut py_surface_fn,
-        gradient_fn_ref,
-        cluster_method.unwrap().into(),
-        boundary_closure.unwrap().into(),
-        progress_sink.as_deref(),
-    );
+    )
+    .cluster_method(cluster_method.unwrap().into())
+    .boundary_closure(boundary_closure.unwrap().into());
+
+    if let Some(refinement_passes) = refinement_passes {
+        builder = builder.refinement_passes(refinement_passes);
+    }
+    if let Some(transform) = sampling_transform.as_ref() {
+        builder = builder.sampling_transform(transform.as_ref());
+    }
+    if let Some(gradient_fn) = gradient_fn_ref {
+        builder = builder.gradient_fn(gradient_fn);
+    }
+    if let Some(sink) = progress_sink.as_deref() {
+        builder = builder.progress_callback(sink);
+    }
+
+    let meshes = builder.build_many(&isovalues);
 
     let meshes: Vec<Mesh> = meshes
         .into_iter()

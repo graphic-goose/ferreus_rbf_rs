@@ -27,7 +27,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::{
-    common,
+    common::{self, SystemLayout},
     global_trend::GlobalTrendTransform,
     interpolant_config::InterpolantSettings,
     linalg::{Lblt, LltRfp},
@@ -142,16 +142,19 @@ impl Domain {
     /// positive definite. The momomial basis could become non-unisolvent if
     /// all points in the domain are on a plane for a 3D system, or line
     /// for a 2D system.
+    ///
+    /// The domain's indices are rows of the system `layout`, and `source_points` are
+    /// its nodes.
     pub fn factorise(
         &mut self,
         source_points: MatRef<f64>,
         interpolant_settings: Arc<InterpolantSettings>,
         solve_for_poly: bool,
         global_trend: &Option<GlobalTrendTransform>,
+        layout: SystemLayout,
     ) {
         let mut lhs: Mat<f64>;
-        let domain_points =
-            ferreus_rbf_utils::select_mat_rows(source_points, &self.overlapping_point_indices);
+        let domain_points = layout.row_points(source_points, &self.overlapping_point_indices);
 
         if interpolant_settings.basis_size != 0 {
             // Scale the domain points to the [-1, 1]^d hypercube for monomial evaluation.
@@ -166,9 +169,19 @@ impl Domain {
                 false => domain_points.clone(),
             };
 
+            // The monomials are those of the original coordinates, while a gradient row
+            // differentiates along an axis of the global trend.
+            let axis_directions = global_trend
+                .as_ref()
+                .map(|gt| gt.inverse_linear_part(domain_points.ncols()));
+
             // Evaluate all candidate monomials.
             let scaled_monomials = polynomials::evaluate_monomials(
                 monomial_points.as_ref(),
+                &layout.axes(&self.overlapping_point_indices),
+                axis_directions
+                    .as_ref()
+                    .map(|directions| directions.as_ref()),
                 &interpolant_settings.polynomial_degree,
                 &interpolant_settings.basis_size,
                 &translation_factor,
@@ -286,12 +299,13 @@ impl Domain {
             self.internal_points_mask.extend(non_special_internal_mask);
 
             let sorted_domain_points =
-                ferreus_rbf_utils::select_mat_rows(source_points, &self.overlapping_point_indices);
+                layout.row_points(source_points, &self.overlapping_point_indices);
 
             // Construct full kernel matrix.
             let a_matrix = ferreus_rbf_utils::get_a_matrix_symmetric_solver(
                 &sorted_domain_points,
                 &sorted_domain_points,
+                &layout.axes(&self.overlapping_point_indices),
                 &(*interpolant_settings).into(),
                 &interpolant_settings.nugget,
             );
@@ -366,6 +380,7 @@ impl Domain {
             lhs = ferreus_rbf_utils::get_a_matrix_symmetric_solver(
                 &domain_points,
                 &domain_points,
+                &layout.axes(&self.overlapping_point_indices),
                 &(*interpolant_settings).into(),
                 &interpolant_settings.nugget,
             );
@@ -504,6 +519,7 @@ mod tests {
         let a_matrix = ferreus_rbf_utils::get_a_matrix_symmetric_solver(
             source_points,
             source_points,
+            &[],
             &(*interpolant_settings).into(),
             &interpolant_settings.nugget,
         );
@@ -515,6 +531,8 @@ mod tests {
 
             let poly_matrix = polynomials::evaluate_monomials(
                 source_points.as_ref(),
+                &[],
+                None,
                 &interpolant_settings.polynomial_degree,
                 &interpolant_settings.basis_size,
                 &translation_factor,
@@ -568,6 +586,8 @@ mod tests {
 
             let scaled_monomials = polynomials::evaluate_monomials(
                 target_points.as_ref(),
+                &[],
+                None,
                 &interpolant_settings.polynomial_degree,
                 &interpolant_settings.basis_size,
                 &translation_factor,
@@ -628,6 +648,11 @@ mod tests {
             interpolant_settings.clone(),
             interpolant_settings.basis_size != 0,
             &None,
+            SystemLayout {
+                num_values: num_points,
+                num_gradients: 0,
+                dims: points.ncols(),
+            },
         );
 
         let domain_coefficients = naive_domain.solve(&values.as_ref(), Par::Seq);

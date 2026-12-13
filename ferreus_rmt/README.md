@@ -42,7 +42,7 @@ Add the crate to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-ferreus_rmt = "0.2"
+ferreus_rmt = "0.3"
 ```
 
 ---
@@ -50,7 +50,7 @@ ferreus_rmt = "0.2"
 
 ```Rust
 use faer::{mat, row, Mat, MatRef};
-use ferreus_rmt::{self, BoundaryClosure, ClusterMethod};
+use ferreus_rmt::{BoundaryClosure, ClusterMethod, IsosurfaceBuilder};
 
 // Define the implicit function for a sphere.
 pub fn sphere(pts: MatRef<'_, f64>) -> Mat<f64> {
@@ -83,19 +83,11 @@ let cluster_method = ClusterMethod::CurvatureWeighted;
 // the sphere and we know the sphere will be closed None is fine.
 let boundary_closure = BoundaryClosure::None;
 
-// Extract the isosurface.
-let mesh = ferreus_rmt::build_isosurface(
-    seed_points.as_ref(),
-    &extents,
-    resolution,
-    None,
-    isovalue,
-    &mut surface_fn,
-    None,
-    cluster_method,
-    boundary_closure,
-    None,
-);
+// Extract the isosurface. Options that are not set keep their defaults.
+let mesh = IsosurfaceBuilder::new(seed_points.as_ref(), &extents, resolution, &mut surface_fn)
+    .cluster_method(cluster_method)
+    .boundary_closure(boundary_closure)
+    .build(isovalue);
 
 // Save the isosurface out to an obj file
 let name = "sphere";

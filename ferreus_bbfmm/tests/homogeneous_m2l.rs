@@ -1,3 +1,14 @@
+/////////////////////////////////////////////////////////////////////////////////////////////
+//
+// Tests that scaling the M2L operators of a homogeneous kernel between tree levels matches
+// computing the operators for every level.
+//
+// Created on: 10 Dec 2026     Author: Daniel Owen
+//
+// Copyright (c) 2026, Maptek Pty Ltd. All rights reserved. Licensed under the MIT License.
+//
+/////////////////////////////////////////////////////////////////////////////////////////////
+
 //! Verifies that scaling the M2L operators of a homogeneous kernel between tree levels
 //! gives the same far field as computing the operators for every level.
 
@@ -41,7 +52,12 @@ impl KernelFunction for Polyharmonic {
     }
 }
 
-fn evaluate(kernel: Polyharmonic, points: &Arc<Mat<f64>>, weights: &Mat<f64>, compression: M2LCompressionType) -> Mat<f64> {
+fn evaluate(
+    kernel: Polyharmonic,
+    points: &Arc<Mat<f64>>,
+    weights: &Mat<f64>,
+    compression: M2LCompressionType,
+) -> Mat<f64> {
     let params = FmmParams {
         max_points_per_cell: 32,
         compression_type: compression,
@@ -49,8 +65,9 @@ fn evaluate(kernel: Polyharmonic, points: &Arc<Mat<f64>>, weights: &Mat<f64>, co
         interpolation_order: None,
     };
     let mut tree = FmmTree::new(points.clone(), 1e-6, kernel, true, None, Some(params));
-    tree.set_weights(weights.as_ref());
-    tree.evaluate(weights.as_ref(), points.as_ref().as_ref()).unwrap()
+    tree.set_weights(weights.as_ref(), None).unwrap();
+    tree.evaluate(weights.as_ref(), None, points.as_ref().as_ref())
+        .unwrap()
 }
 
 fn check(degree: i32, compression: M2LCompressionType) {
@@ -60,10 +77,29 @@ fn check(degree: i32, compression: M2LCompressionType) {
     let points = Arc::new(Mat::from_fn(n, 3, |_, _| rng.random_range(-2.0..2.0)));
     let weights = Mat::from_fn(n, 1, |_, _| rng.random_range(-1.0..1.0));
 
-    let scaled = evaluate(Polyharmonic { degree, declare_homogeneity: true }, &points, &weights, compression);
-    let per_level = evaluate(Polyharmonic { degree, declare_homogeneity: false }, &points, &weights, compression);
+    let scaled = evaluate(
+        Polyharmonic {
+            degree,
+            declare_homogeneity: true,
+        },
+        &points,
+        &weights,
+        compression,
+    );
+    let per_level = evaluate(
+        Polyharmonic {
+            degree,
+            declare_homogeneity: false,
+        },
+        &points,
+        &weights,
+        compression,
+    );
 
-    let kernel = Polyharmonic { degree, declare_homogeneity: false };
+    let kernel = Polyharmonic {
+        degree,
+        declare_homogeneity: false,
+    };
     let direct = Mat::from_fn(n, 1, |i, _| {
         (0..n)
             .map(|j| weights[(j, 0)] * kernel.evaluate(points.row(i), points.row(j)))
@@ -78,7 +114,10 @@ fn check(degree: i32, compression: M2LCompressionType) {
         scaled_error <= 2.0 * per_level_error + 1e-12,
         "degree {degree} {compression:?}: scaled operators error {scaled_error:.3e}, per-level {per_level_error:.3e}"
     );
-    assert!(scaled_error < 1e-6, "degree {degree} {compression:?}: error {scaled_error:.3e}");
+    assert!(
+        scaled_error < 1e-6,
+        "degree {degree} {compression:?}: error {scaled_error:.3e}"
+    );
 }
 
 #[test]

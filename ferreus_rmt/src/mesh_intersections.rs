@@ -97,6 +97,14 @@ fn opposite_edge(tri: Triangle3, vertex_idx: usize) -> ([f64; 3], [f64; 3]) {
     tri.edges()[(vertex_idx + 1) % 3]
 }
 
+/// Returns the length of the longest edge of `tri`.
+fn longest_edge(tri: Triangle3) -> f64 {
+    tri.edges()
+        .iter()
+        .map(|(p0, p1)| p0.distance(*p1))
+        .fold(0.0, f64::max)
+}
+
 /// Tests whether two triangles sharing one vertex also cross through each other's interior.
 ///
 /// A shared vertex alone is valid mesh adjacency. The pair is only a true self-intersection if
@@ -104,6 +112,9 @@ fn opposite_edge(tri: Triangle3, vertex_idx: usize) -> ([f64; 3], [f64; 3]) {
 fn shared_vertex_extra_crossing(a_tri: Triangle3, b_tri: Triangle3, tolerance: f64) -> bool {
     let av = a_tri.vertices();
     let bv = b_tri.vertices();
+    // Triangles smaller than a unit are tested with a proportionally smaller tolerance, so that
+    // a crossing between two small triangles is not mistaken for contact.
+    let piercing_tolerance = tolerance * longest_edge(a_tri).min(longest_edge(b_tri)).min(1.0);
     for i in 0..3 {
         for j in 0..3 {
             if !av[i].close_to(bv[j], tolerance) {
@@ -111,8 +122,8 @@ fn shared_vertex_extra_crossing(a_tri: Triangle3, b_tri: Triangle3, tolerance: f
             }
             let (a0, a1) = opposite_edge(a_tri, i);
             let (b0, b1) = opposite_edge(b_tri, j);
-            return b_tri.segment_pierces_interior(a0, a1, tolerance)
-                || a_tri.segment_pierces_interior(b0, b1, tolerance);
+            return b_tri.segment_pierces_interior(a0, a1, piercing_tolerance)
+                || a_tri.segment_pierces_interior(b0, b1, piercing_tolerance);
         }
     }
     false
@@ -389,6 +400,59 @@ mod tests {
             [0.75, 0.25, 0.0],
         ];
         assert_intersections(&vertices, &[[0, 1, 2], [3, 4, 5]], &[0, 1]);
+    }
+
+    #[test]
+    fn small_piercing_triangles_return_both_ids() {
+        // The same crossing as `piercing_triangle_returns_both_ids`, at a millimetre scale and
+        // away from the origin.
+        let scale = 1.0e-3;
+        let origin = [10468.5, 10363.3, 896.9];
+        let vertices = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.25, 0.25, -1.0],
+            [0.25, 0.25, 1.0],
+            [0.75, 0.25, 0.0],
+        ]
+        .map(|p: [f64; 3]| [0, 1, 2].map(|axis| origin[axis] + scale * p[axis]));
+        assert_intersections(&vertices, &[[0, 1, 2], [3, 4, 5]], &[0, 1]);
+    }
+
+    #[test]
+    fn small_shared_vertex_plus_interior_crossing_returns_both_ids() {
+        let scale = 1.0e-4;
+        let origin = [10468.5, 10363.3, 896.9];
+        let vertices = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.75, -0.25, -1.0],
+            [-0.25, 0.75, 1.0],
+        ]
+        .map(|p: [f64; 3]| [0, 1, 2].map(|axis| origin[axis] + scale * p[axis]));
+        assert_intersections(&vertices, &[[0, 1, 2], [0, 3, 4]], &[0, 1]);
+    }
+
+    #[test]
+    fn small_fan_around_shared_vertex_returns_no_ids() {
+        let scale = 1.0e-4;
+        let origin = [10468.5, 10363.3, 896.9];
+        let vertices = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ]
+        .map(|p: [f64; 3]| [0, 1, 2].map(|axis| origin[axis] + scale * p[axis]));
+        assert_intersections(
+            &vertices,
+            &[[0, 1, 5], [0, 2, 5], [0, 3, 5], [0, 4, 5]],
+            &[],
+        );
     }
 
     #[test]

@@ -9,14 +9,17 @@
 /////////////////////////////////////////////////////////////////////////////////////////////
 
 use crate::{
-    common,
+    common::{self, SystemLayout},
     config::{Params, Solvers},
     domain::Domain,
     global_trend::{GlobalTrend, GlobalTrendTransform},
     interpolant_config::{FittingAccuracyType, InterpolantSettings},
     isosurfacing::{self, Mesh},
     iterative_solvers, polynomials,
-    preconditioning::{domain_decomposition::DDMTree, schwarz},
+    preconditioning::{
+        domain_decomposition::DDMTree,
+        schwarz::{self, SchwarzCycles},
+    },
     progress::{ProgressMsg, ProgressSink, ProgressSinkExt},
 };
 
@@ -55,6 +58,14 @@ pub struct Coefficients {
     /// This is `None` when no polynomial component was included in the
     /// system, or `Some(matrix)` otherwise.
     pub poly_coefficients: Option<Mat<f64>>,
+
+    #[serde(default, with = "crate::serde_faer_mat::option")]
+    /// Coefficients associated with the gradient points, if present.
+    ///
+    /// This is `None` when no gradient points were given, or `Some(matrix)`
+    /// of shape (M, D) otherwise, where M is the number of gradient points
+    /// and D is the dimensionality.
+    pub gradient_coefficients: Option<Mat<f64>>,
 }
 
 impl Coefficients {
@@ -64,6 +75,7 @@ impl Coefficients {
         Self {
             point_coefficients,
             poly_coefficients,
+            gradient_coefficients: None,
         }
     }
 }
@@ -96,6 +108,9 @@ struct IterativeSolver {
 
     /// Kernel configuration shared across the solver.
     pub interpolant_settings: Arc<InterpolantSettings>,
+
+    /// Rows of the system.
+    pub layout: SystemLayout,
 }
 
 impl IterativeSolver {
@@ -110,6 +125,7 @@ impl IterativeSolver {
             None,
             &self.monomial_matrix,
             &self.interpolant_settings.nugget,
+            self.layout,
         )
     }
 
@@ -128,6 +144,7 @@ impl IterativeSolver {
             target_indices,
             &self.monomial_matrix,
             &self.interpolant_settings.nugget,
+            self.layout,
         )
     }
 
@@ -141,12 +158,18 @@ impl IterativeSolver {
             self.matvec_partial(weights, target_indices)
         };
 
+        let cycles = match self.layout.num_gradients > 0usize {
+            true => SchwarzCycles::Sawtooth2,
+            false => SchwarzCycles::Sawtooth,
+        };
+
         schwarz::schwarz_preconditioner(
             residuals,
             &mut *self.ddm_tree.lock().unwrap(),
             &matvec,
             &self.interpolant_settings,
             &self.orthonormal_poly,
+            &cycles,
         )
     }
 }
@@ -160,6 +183,9 @@ fn panic_on_fmm_error<T>(err: FmmError) -> T {
         }
         FmmError::KernelDoesNotSupportGradients => {
             panic!("gradient evaluation requested but kernel does not support gradients")
+        }
+        FmmError::KernelDoesNotSupportHessians => {
+            panic!("gradient points given but kernel does not support Hessians")
         }
         FmmError::InvalidTargets(reason) => {
             panic!("invalid evaluation targets: {reason}")
@@ -177,13 +203,36 @@ enum FmmEvaluatorMode {
 
 /// Cached kernel evaluator. Direct evaluation has no spatial extent restriction.
 #[derive(Debug)]
-enum Evaluator {
+enum KernelEvaluator {
     Direct {
         source_points: Arc<Mat<f64>>,
         kernel_params: KernelParams,
         batch_size: usize,
     },
     Fmm(Box<FmmTree>),
+}
+
+/// A kernel evaluator and the weights of its sources.
+#[derive(Debug)]
+struct Evaluator {
+    kernel: KernelEvaluator,
+    node_weights: NodeWeights,
+}
+
+/// Weight and gradient weight of each source of an evaluator when there are gradient
+/// points: the sources are then the points followed by the gradient points. `None`
+/// without gradient points, when the weights are the point coefficients.
+type NodeWeights = Option<(Mat<f64>, Mat<f64>)>;
+
+/// The weights and gradient weights of the sources of an evaluator.
+fn source_weights<'a>(
+    coefficients: &'a Coefficients,
+    node_weights: &'a NodeWeights,
+) -> (MatRef<'a, f64>, Option<MatRef<'a, f64>>) {
+    match node_weights {
+        Some((weights, gradient_weights)) => (weights.as_ref(), Some(gradient_weights.as_ref())),
+        None => (coefficients.point_coefficients.as_ref(), None),
+    }
 }
 
 /// Convenience helper struct used in the _evaluate function.
@@ -215,6 +264,7 @@ pub struct RBFInterpolatorBuilder {
     interpolant_settings: InterpolantSettings,
     params: Params,
     global_trend: Option<GlobalTrend>,
+    gradient_data: Option<(Mat<f64>, Mat<f64>)>,
     progress_callback: Option<Arc<dyn ProgressSink>>,
 }
 
@@ -236,6 +286,7 @@ impl RBFInterpolatorBuilder {
             interpolant_settings: interpolant_settings,
             params: Params::builder(interpolant_settings.kernel_type).build(),
             global_trend: None,
+            gradient_data: None,
             progress_callback: None,
         }
     }
@@ -255,6 +306,23 @@ impl RBFInterpolatorBuilder {
         self
     }
 
+    /// Adds gradient constraints, making this a Hermite RBF interpolator.
+    ///
+    /// The interpolant then also matches `gradients` at `gradient_points`, both of shape
+    /// `(M, D)`. Gradient points need not coincide with the data points. Gradient points
+    /// that duplicate one another are removed, keeping the first, unless
+    /// [`Params::test_unique`] is off.
+    ///
+    /// The Hermite system is solved by the same FMM and domain decomposition methods
+    /// as a system of values only. Only the cubic kernel is supported, as the others
+    /// are not twice differentiable at the origin, with a single value column. The
+    /// fitting accuracy applies to values and gradients alike; with a [`GlobalTrend`]
+    /// it applies to the gradients along the axes of the trend.
+    pub fn gradient_points(mut self, gradient_points: Mat<f64>, gradients: Mat<f64>) -> Self {
+        self.gradient_data = Some((gradient_points, gradients));
+        self
+    }
+
     /// Optional callback for reporting solver progress.
     ///
     /// Skipped during serialization.
@@ -270,8 +338,73 @@ impl RBFInterpolatorBuilder {
             self.point_values,
             self.interpolant_settings,
             self.global_trend,
+            self.gradient_data,
             self.params,
             self.progress_callback,
+        )
+    }
+}
+
+/// Builder for extracting isosurfaces from an [`RBFInterpolator`] using a surface-following,
+/// regularised marching tetrahedra algorithm.
+///
+/// The builder should be called via the [`RBFInterpolator::isosurface_builder`] method.
+/// [`RBFIsosurfaceBuilder::build`] extracts the surface for one isovalue and
+/// [`RBFIsosurfaceBuilder::build_many`] for several.
+///
+/// | Option | Default |
+/// |---|---|
+/// | [`boundary_closure`](Self::boundary_closure) | [`BoundaryClosure::None`] |
+/// | [`refinement_passes`](Self::refinement_passes) | `1` |
+pub struct RBFIsosurfaceBuilder<'a> {
+    interpolator: &'a mut RBFInterpolator,
+    extents: &'a [f64],
+    resolution: f64,
+    boundary_closure: BoundaryClosure,
+    refinement_passes: usize,
+}
+
+impl<'a> RBFIsosurfaceBuilder<'a> {
+    /// Creates a new builder with the required inputs. See
+    /// [`RBFInterpolator::isosurface_builder`].
+    fn new(interpolator: &'a mut RBFInterpolator, extents: &'a [f64], resolution: f64) -> Self {
+        Self {
+            interpolator,
+            extents,
+            resolution,
+            boundary_closure: BoundaryClosure::None,
+            refinement_passes: 1,
+        }
+    }
+
+    /// Sets the [`BoundaryClosure`] method used where the surface meets the extents.
+    pub fn boundary_closure(mut self, boundary_closure: BoundaryClosure) -> Self {
+        self.boundary_closure = boundary_closure;
+        self
+    }
+
+    /// Sets the number of passes that move the mesh vertices onto the isosurface after meshing.
+    /// `0` disables refinement.
+    ///
+    /// Each pass evaluates the interpolant and its gradient once at every vertex.
+    pub fn refinement_passes(mut self, refinement_passes: usize) -> Self {
+        self.refinement_passes = refinement_passes;
+        self
+    }
+
+    /// Extracts the isosurface at `isovalue`.
+    pub fn build(&mut self, isovalue: f64) -> Mesh {
+        self.build_many(&[isovalue]).into_iter().next().unwrap()
+    }
+
+    /// Extracts one isosurface for each of `isovalues`, in order.
+    pub fn build_many(&mut self, isovalues: &[f64]) -> Vec<Mesh> {
+        self.interpolator.extract_isosurfaces(
+            self.extents,
+            self.resolution,
+            isovalues,
+            self.boundary_closure,
+            self.refinement_passes,
         )
     }
 }
@@ -315,8 +448,16 @@ pub struct RBFInterpolator {
     /// Optional global trend transform (anisotropy / rotation).
     global_trend: Option<GlobalTrendTransform>,
 
-    /// Interpolation order measured for the fitting FMM, which evaluators reuse unless
-    /// [`FmmParams::accuracy`](crate::config::FmmParams::accuracy) is set. `None` when no
+    /// Coordinates of the gradient points, if any, of shape (M, D).
+    #[serde(default, with = "crate::serde_faer_mat::option")]
+    pub gradient_points: Option<Mat<f64>>,
+
+    /// Gradient of the interpolant at each gradient point, of shape (M, D).
+    #[serde(default, with = "crate::serde_faer_mat::option")]
+    pub gradients: Option<Mat<f64>>,
+
+    /// Interpolation order measured for the fitting FMM. Evaluators use at least this order
+    /// unless [`FmmParams::accuracy`](crate::config::FmmParams::accuracy) is set. `None` when no
     /// order was measured (explicit accuracy, a direct solve, or a model saved without it).
     #[serde(default)]
     fitted_interpolation_order: Option<usize>,
@@ -345,6 +486,7 @@ impl RBFInterpolator {
         point_values: Mat<f64>,
         interpolant_settings: InterpolantSettings,
         global_trend: Option<GlobalTrend>,
+        gradient_data: Option<(Mat<f64>, Mat<f64>)>,
         params: Params,
         progress_callback: Option<Arc<dyn ProgressSink>>,
     ) -> Self {
@@ -363,6 +505,59 @@ impl RBFInterpolator {
             ks.set_basis_size(&dimensions);
             ks
         });
+
+        let (gradient_points, gradients) = match gradient_data {
+            Some((gradient_points, gradients)) => {
+                assert!(
+                    interpolant_settings.kernel_type
+                        == crate::interpolant_config::RBFKernelType::Cubic,
+                    "gradient points are only supported with the cubic kernel"
+                );
+                assert_eq!(
+                    point_values.ncols(),
+                    1,
+                    "gradient points support a single value column"
+                );
+                assert_eq!(
+                    gradient_points.ncols(),
+                    dimensions,
+                    "gradient points must have the same dimensions as the points"
+                );
+                assert_eq!(
+                    gradient_points.shape(),
+                    gradients.shape(),
+                    "gradient points and gradients must have the same shape"
+                );
+                (Some(gradient_points), Some(gradients))
+            }
+            None => (None, None),
+        };
+
+        // Coincident gradient points make the system singular, as coincident points do,
+        // so only the first of each group is kept.
+        let (mut gradient_points, gradients) = match (gradient_points, gradients) {
+            (Some(gradient_points), Some(gradients)) if params.test_unique => {
+                let idx = remove_duplicates(gradient_points.as_ref(), &interpolant_settings);
+
+                if idx.len() == gradient_points.nrows() {
+                    (Some(gradient_points), Some(gradients))
+                } else {
+                    if let Some(sink) = &progress_callback {
+                        sink.emit(ProgressMsg::DuplicatesRemoved {
+                            num_duplicates: gradient_points.nrows() - idx.len(),
+                        });
+                    }
+                    (
+                        Some(ferreus_rbf_utils::select_mat_rows(
+                            gradient_points.as_ref(),
+                            &idx,
+                        )),
+                        Some(ferreus_rbf_utils::select_mat_rows(gradients.as_ref(), &idx)),
+                    )
+                }
+            }
+            gradient_data => gradient_data,
+        };
 
         let (mut unique_points, unique_point_values) = if params.test_unique {
             let idx = remove_duplicates(points.as_ref(), &interpolant_settings);
@@ -390,6 +585,8 @@ impl RBFInterpolator {
                 let global_trend_transform =
                     GlobalTrendTransform::new(center, global_trend.unwrap());
                 unique_points = global_trend_transform.transform_points(unique_points.as_ref());
+                gradient_points = gradient_points
+                    .map(|points| global_trend_transform.transform_points(points.as_ref()));
                 Some(global_trend_transform)
             }
             false => None,
@@ -401,6 +598,7 @@ impl RBFInterpolator {
             coefficients: Coefficients {
                 point_coefficients: Mat::<f64>::new(),
                 poly_coefficients: None,
+                gradient_coefficients: None,
             },
             interpolant_settings,
             translation_factor: Vec::default(),
@@ -409,6 +607,8 @@ impl RBFInterpolator {
             evaluator: None,
             evaluation_extents: None,
             global_trend: global_trend_transform,
+            gradient_points,
+            gradients,
             fitted_interpolation_order: None,
             progress_callback: progress_callback,
         };
@@ -418,12 +618,16 @@ impl RBFInterpolator {
         let solver_duration = solver_start.elapsed();
 
         if let Some(sink) = &interpolator.progress_callback {
+            let mut num_points = interpolator.points.nrows();
+            if let Some(grad_points) = &interpolator.gradient_points {
+                num_points += grad_points.nrows()
+            }
             let msg = format!(
                 "Took {:?} to solve RBF for {} points using the following settings:\n\
                 Kernel: {:?}, Polynomial degree: {}\n\
                 Fitting accuracy: {:?}, Tolerance type: {:?}",
                 solver_duration,
-                interpolator.points.nrows(),
+                num_points,
                 interpolator.interpolant_settings.kernel_type,
                 interpolator.interpolant_settings.polynomial_degree,
                 interpolator.interpolant_settings.fitting_accuracy.tolerance,
@@ -440,12 +644,34 @@ impl RBFInterpolator {
     }
 
     fn setup_and_solve(&mut self) {
-        let num_points = self.points.nrows();
-        let num_val_cols = self.point_values.ncols();
+        // The system has a row for each point and for each axis of each gradient point
+        // (see `SystemLayout`), and the kernel tree and preconditioner are built over
+        // the points and gradient points together.
+        let layout = self.layout();
+        let nodes = self.source_nodes();
+        let system_values = match &self.gradients {
+            Some(gradients) => {
+                // A gradient row differentiates along an axis of the nodes, which are in
+                // the coordinates of the global trend.
+                let transformed_gradients = self
+                    .global_trend
+                    .as_ref()
+                    .map(|gt| gt.transform_gradients(gradients.as_ref()));
+                let gradients = transformed_gradients.as_ref().unwrap_or(gradients);
+                Mat::from_fn(layout.num_rows(), 1, |row, _| match layout.axis(row) {
+                    None => self.point_values[(row, 0)],
+                    Some(axis) => gradients[(layout.node(row) - layout.num_values, axis)],
+                })
+            }
+            None => self.point_values.clone(),
+        };
+
+        let num_points = layout.num_rows();
+        let num_val_cols = system_values.ncols();
 
         if self.interpolant_settings.basis_size != 0 {
             (self.translation_factor, self.scale_factor) =
-                common::get_cheb_cube_scaling_factors(&self.points);
+                common::get_cheb_cube_scaling_factors(&nodes);
         }
 
         if num_points < self.params.naive_solve_threshold {
@@ -456,14 +682,15 @@ impl RBFInterpolator {
                 vec![true; naive_domain.overlapping_point_indices.len()];
 
             naive_domain.factorise(
-                self.points.as_mat_ref(),
+                nodes.as_mat_ref(),
                 self.interpolant_settings.clone(),
                 true,
                 &self.global_trend,
+                layout,
             );
 
             let domain_coefficients =
-                naive_domain.solve(&self.point_values.as_ref(), faer::get_global_parallelism());
+                naive_domain.solve(&system_values.as_ref(), faer::get_global_parallelism());
 
             let mut global_point_coefficients = Mat::<f64>::zeros(num_points, num_val_cols);
 
@@ -486,7 +713,7 @@ impl RBFInterpolator {
 
             let accuracy = self.fmm_accuracy();
             let kernel_params: KernelParams = (*self.interpolant_settings).into();
-            let extents = ferreus_rbf_utils::get_pointarray_extents(self.points.as_mat_ref());
+            let extents = ferreus_rbf_utils::get_pointarray_extents(nodes.as_mat_ref());
 
             // The order is needed up front to size the leaves for fitting. Unless the FMM
             // accuracy is set explicitly, it is a first guess that is checked below against
@@ -494,7 +721,7 @@ impl RBFInterpolator {
             let initial_order =
                 FmmTree::interpolation_order_for_accuracy(kernel_params, accuracy, &extents);
 
-            let points = self.points.clone();
+            let points = nodes.clone();
             let fmm_params = self.params.fmm_params;
             let build_tree = |order: usize| {
                 FmmTree::new(
@@ -512,19 +739,33 @@ impl RBFInterpolator {
             let mut monomial_matrix: Option<Mat<f64>> = None;
             let mut orthonormal_poly: Option<Mat<f64>> = None;
 
-            let mut rhs = self.point_values.clone();
+            let mut rhs = system_values.clone();
 
             if self.interpolant_settings.basis_size != 0 {
                 let monomial_points = match self.global_trend.is_some() {
                     true => {
                         let gt = self.global_trend.as_ref().unwrap();
-                        Arc::new(gt.inverse_transform_points(&self.points))
+                        Arc::new(gt.inverse_transform_points(&nodes))
                     }
-                    false => self.points.clone(),
+                    false => nodes.clone(),
                 };
 
+                // The monomials are those of the original coordinates, while a gradient
+                // row differentiates along an axis of the global trend.
+                let axis_directions = self
+                    .global_trend
+                    .as_ref()
+                    .map(|gt| gt.inverse_linear_part(nodes.ncols()));
+
+                let rows: Vec<usize> = (0..num_points).collect();
                 monomial_matrix = Some(polynomials::evaluate_monomials(
-                    monomial_points.as_mat_ref(),
+                    layout
+                        .row_points(monomial_points.as_mat_ref(), &rows)
+                        .as_ref(),
+                    &layout.axes(&rows),
+                    axis_directions
+                        .as_ref()
+                        .map(|directions| directions.as_ref()),
                     &self.interpolant_settings.polynomial_degree,
                     &self.interpolant_settings.basis_size,
                     &self.translation_factor,
@@ -545,10 +786,11 @@ impl RBFInterpolator {
             }
 
             let ddm_tree = DDMTree::new(
-                self.points.as_mat_ref(),
+                nodes.as_mat_ref(),
                 &self.interpolant_settings,
                 self.params.ddm_params,
                 &self.global_trend,
+                layout,
             );
 
             let ddm_tree = Mutex::new(ddm_tree);
@@ -559,6 +801,7 @@ impl RBFInterpolator {
                 monomial_matrix: monomial_matrix,
                 orthonormal_poly: orthonormal_poly,
                 interpolant_settings: self.interpolant_settings.clone(),
+                layout,
             };
 
             let matvec = |x: MatRef<f64>| iterative_solver.matvec(x);
@@ -588,7 +831,7 @@ impl RBFInterpolator {
             if select_order {
                 let selection = select_fitting_order(
                     &iterative_solver,
-                    self.points.as_mat_ref(),
+                    nodes.as_mat_ref(),
                     kernel_params,
                     self.params.direct_eval_batch_size,
                     &starting_weights,
@@ -626,10 +869,13 @@ impl RBFInterpolator {
                         rhs.submatrix(0, col, rhs.nrows(), 1),
                         Some(&precon),
                         None,
-                        seed_fgmres
-                            .then(|| (starting_weights[col].as_ref(), starting_products[col].as_ref())),
-                        20,
-                        5,
+                        seed_fgmres.then(|| {
+                            (
+                                starting_weights[col].as_ref(),
+                                starting_products[col].as_ref(),
+                            )
+                        }),
+                        100,
                         &self.interpolant_settings.fitting_accuracy,
                         self.progress_callback.clone(),
                     ),
@@ -666,7 +912,82 @@ impl RBFInterpolator {
 
         if let Some(gt) = &self.global_trend {
             self.points = Arc::new(gt.inverse_transform_points(&self.points));
+            self.gradient_points = self
+                .gradient_points
+                .as_ref()
+                .map(|points| gt.inverse_transform_points(points));
         }
+
+        // The solve returns one column: a coefficient per point, then one per axis of
+        // each gradient point. Store the two parts separately.
+        if let Some(gradient_points) = &self.gradient_points {
+            let (n, d) = self.points.shape();
+            let all = &self.coefficients.point_coefficients;
+            self.coefficients.gradient_coefficients =
+                Some(Mat::from_fn(gradient_points.nrows(), d, |k, a| {
+                    all[(n + k * d + a, 0)]
+                }));
+            self.coefficients.point_coefficients = all.subrows(0, n).to_owned();
+        }
+    }
+
+    /// Internal: the rows of the system.
+    fn layout(&self) -> SystemLayout {
+        SystemLayout {
+            num_values: self.points.nrows(),
+            num_gradients: self.gradient_points.as_ref().map_or(0, Mat::nrows),
+            dims: self.points.ncols(),
+        }
+    }
+
+    /// Internal: the sources of the evaluators: the points, followed by any gradient
+    /// points.
+    fn source_nodes(&self) -> Arc<Mat<f64>> {
+        match &self.gradient_points {
+            Some(gradient_points) => Arc::new(concat![
+                [self.points.as_ref().as_ref()],
+                [gradient_points.as_ref()]
+            ]),
+            None => self.points.clone(),
+        }
+    }
+
+    /// Internal: the extents of the points and any gradient points together, without
+    /// joining them.
+    fn source_extents(&self) -> Vec<f64> {
+        let extents = ferreus_rbf_utils::get_pointarray_extents(self.points.as_mat_ref());
+        match &self.gradient_points {
+            Some(gradient_points) => union_extents(
+                &extents,
+                &ferreus_rbf_utils::get_pointarray_extents(gradient_points.as_ref()),
+            ),
+            None => extents,
+        }
+    }
+
+    /// Internal: the weights of the source nodes when there are gradient points.
+    fn node_weights(&self) -> NodeWeights {
+        let gradient_coefficients = self.coefficients.gradient_coefficients.as_ref()?;
+        let point_coefficients = &self.coefficients.point_coefficients;
+        let (n, d) = self.points.shape();
+        let num_nodes = n + gradient_coefficients.nrows();
+
+        Some((
+            Mat::from_fn(num_nodes, 1, |i, _| {
+                if i < n {
+                    point_coefficients[(i, 0)]
+                } else {
+                    0.0
+                }
+            }),
+            Mat::from_fn(num_nodes, d, |i, a| {
+                if i < n {
+                    0.0
+                } else {
+                    gradient_coefficients[(i - n, a)]
+                }
+            }),
+        ))
     }
 
     /// Creates an [`RBFInterpolator`] from pre-solved coefficients.
@@ -678,7 +999,10 @@ impl RBFInterpolator {
     /// ### Parameters
     /// - `points`: Coordinates of the data points used to solve the system.
     /// - `coefficients`: Pre-solved [`Coefficients`] containing point and
-    ///   optional polynomial coefficients.
+    ///   optional polynomial and gradient coefficients.
+    /// - `gradient_points`: Coordinates of the gradient points used to solve the
+    ///   system, of shape `(M, D)`. Required when `coefficients` has gradient
+    ///   coefficients, and `None` otherwise.
     /// - `interpolant_settings`: Configuration of the RBF kernel, must match
     ///   the settings used when solving.
     /// - `params`: Optional solver/algorithm parameters (used for thread pool
@@ -687,10 +1011,14 @@ impl RBFInterpolator {
     ///   the evaluator. If provided, the evaluator will be built with the union
     ///   of source point extents and target extents. Format:
     ///   `[x_min, y_min, z_min, x_max, y_max, z_max]`.
-    /// ```
+    ///
+    /// ### Panics
+    /// If `gradient_points` is given without gradient coefficients or the reverse, or if
+    /// their shapes differ.
     pub fn from_coefficients(
         points: Mat<f64>,
         coefficients: Coefficients,
+        gradient_points: Option<Mat<f64>>,
         interpolant_settings: InterpolantSettings,
         params: Option<Params>,
         target_extents: Option<Vec<f64>>,
@@ -712,27 +1040,46 @@ impl RBFInterpolator {
         let params =
             params.unwrap_or_else(|| Params::builder(interpolant_settings.kernel_type).build());
 
-        // Compute scaling factors for polynomial evaluation if needed
-        let (translation_factor, scale_factor) = if interpolant_settings.basis_size != 0 {
-            common::get_cheb_cube_scaling_factors(&points)
-        } else {
-            (Vec::default(), Vec::default())
-        };
+        match (&gradient_points, &coefficients.gradient_coefficients) {
+            (Some(gradient_points), Some(gradient_coefficients)) => assert_eq!(
+                gradient_points.shape(),
+                gradient_coefficients.shape(),
+                "gradient points and gradient coefficients must have the same shape"
+            ),
+            (None, None) => {}
+            _ => panic!("gradient points and gradient coefficients must be given together"),
+        }
+        if let Some(gradient_points) = &gradient_points {
+            assert_eq!(
+                gradient_points.ncols(),
+                dimensions,
+                "gradient points must have the same dimensions as the points"
+            );
+        }
 
         let mut interpolator = Self {
             points: Arc::new(points),
             point_values: Mat::<f64>::new(), // Empty - not needed for evaluation only
             coefficients,
             interpolant_settings,
-            translation_factor,
-            scale_factor,
+            translation_factor: Vec::default(),
+            scale_factor: Vec::default(),
             params,
             evaluator: None,
             evaluation_extents: None,
             global_trend: None,
+            gradient_points,
+            gradients: None, // Not needed for evaluation only
             fitted_interpolation_order: None,
             progress_callback: None,
         };
+
+        // Compute scaling factors for polynomial evaluation if needed, over the points and
+        // any gradient points, as when solving
+        if interpolator.interpolant_settings.basis_size != 0 {
+            (interpolator.translation_factor, interpolator.scale_factor) =
+                common::get_cheb_cube_scaling_factors(&interpolator.source_nodes());
+        }
 
         // If target extents are provided, build evaluator with union of source and target extents
         if let Some(target_ext) = target_extents {
@@ -750,7 +1097,8 @@ impl RBFInterpolator {
     /// [`FmmParams::accuracy`](crate::config::FmmParams::accuracy) if set, otherwise the
     /// fitting tolerance / 100, in the units of the data values. When fitting without an
     /// explicit accuracy, this only sets the first guess of the order (see
-    /// `select_fitting_order`), and evaluators reuse the measured order.
+    /// `select_fitting_order`), and evaluators use the higher of the measured order and
+    /// the order for this accuracy.
     fn fmm_accuracy(&self) -> f64 {
         self.params
             .fmm_params
@@ -760,14 +1108,20 @@ impl RBFInterpolator {
 
     /// Internal: the fitting tolerance in the units of the data values.
     fn fitting_tolerance(&self) -> f64 {
-        let fitting_accuracy = self.interpolant_settings.fitting_accuracy;
+        let fitting_accuracy: crate::interpolant_config::FittingAccuracy =
+            self.interpolant_settings.fitting_accuracy;
         match fitting_accuracy.tolerance_type {
             FittingAccuracyType::Absolute => fitting_accuracy.tolerance,
             // A relative tolerance is a fraction of the initial mismatch, the data values,
             // so it is scaled by their root mean square.
             FittingAccuracyType::Relative => {
-                let num_values = (self.point_values.nrows() * self.point_values.ncols()) as f64;
-                fitting_accuracy.tolerance * self.point_values.norm_l2() / num_values.sqrt()
+                let mut num_values = self.point_values.nrows() * self.point_values.ncols();
+                let mut sum_of_squares = self.point_values.norm_l2().powi(2);
+                if let Some(gradients) = &self.gradients {
+                    num_values += gradients.nrows() * gradients.ncols();
+                    sum_of_squares += gradients.norm_l2().powi(2);
+                }
+                fitting_accuracy.tolerance * (sum_of_squares / num_values as f64).sqrt()
             }
         }
     }
@@ -787,7 +1141,7 @@ impl RBFInterpolator {
         extents: Option<Vec<f64>>,
         target_points: Option<EvaluationTargets<'_>>,
     ) -> FmmTree {
-        let mut points = self.points.clone();
+        let mut points = self.source_nodes();
 
         let mut evaluator_extents = extents.clone();
 
@@ -829,11 +1183,28 @@ impl RBFInterpolator {
             target_points
         };
 
-        // Reuse the measured fitting order: choosing one from the accuracy alone can be far
-        // higher for a kernel with a kink, such as a range or a compact support.
-        let mut bbfmm_params = self.params.fmm_params.to_bbfmm_params(self.points.ncols(), None);
+        // Use the higher of the measured fitting order and the order for the FMM accuracy.
+        // Neither is enough on its own. The fitting order only has to make the matvec accurate
+        // at the data points, which a low order does when the interpolant is nearly flat away
+        // from them, and an isosurface there then moves a long way for a small error in the
+        // value. The order for the accuracy bounds the error of the kernel and not that of
+        // the weighted sum, so it can be too low when the weights are large.
+        let mut bbfmm_params = self
+            .params
+            .fmm_params
+            .to_bbfmm_params(self.points.ncols(), None);
         if self.params.fmm_params.accuracy.is_none() {
-            bbfmm_params.interpolation_order = self.fitted_interpolation_order;
+            if let (Some(fitted_order), Some(extents)) = (
+                self.fitted_interpolation_order,
+                evaluator_extents.as_deref(),
+            ) {
+                let accuracy_order = FmmTree::interpolation_order_for_accuracy(
+                    (*self.interpolant_settings).into(),
+                    self.fmm_accuracy(),
+                    extents,
+                );
+                bbfmm_params.interpolation_order = Some(fitted_order.max(accuracy_order));
+            }
         }
 
         let tree = FmmTree::new_with_targets(
@@ -860,24 +1231,32 @@ impl RBFInterpolator {
         mode: FmmEvaluatorMode,
         target_points: Option<EvaluationTargets<'_>>,
     ) -> Evaluator {
-        if self.points.nrows() < self.params.direct_eval_threshold {
+        let node_weights = self.node_weights();
+
+        let kernel = if self.layout().num_nodes() < self.params.direct_eval_threshold {
             let source_points = match &self.global_trend {
-                Some(gt) => Arc::new(gt.transform_points(self.points.as_mat_ref())),
-                None => self.points.clone(),
+                Some(gt) => Arc::new(gt.transform_points(self.source_nodes().as_mat_ref())),
+                None => self.source_nodes(),
             };
-            Evaluator::Direct {
+            KernelEvaluator::Direct {
                 source_points,
                 kernel_params: (*self.interpolant_settings).into(),
                 batch_size: self.params.direct_eval_batch_size,
             }
         } else {
             let mut tree = self._setup_fmmtree(sparse, extents, target_points);
-            let weights = self.coefficients.point_coefficients.as_mat_ref();
-            tree.set_weights(weights);
+            let (weights, gradient_weights) = source_weights(&self.coefficients, &node_weights);
+            tree.set_weights(weights, gradient_weights)
+                .unwrap_or_else(panic_on_fmm_error);
             if matches!(mode, FmmEvaluatorMode::Leaves) {
                 tree.set_local_coefficients();
             }
-            Evaluator::Fmm(Box::new(tree))
+            KernelEvaluator::Fmm(Box::new(tree))
+        };
+
+        Evaluator {
+            kernel,
+            node_weights,
         }
     }
 
@@ -886,7 +1265,7 @@ impl RBFInterpolator {
         target_points: Option<EvaluationTargets<'_>>,
         target_extents: Option<&Vec<f64>>,
     ) -> Vec<f64> {
-        let source_extents = ferreus_rbf_utils::get_pointarray_extents(self.points.as_mat_ref());
+        let source_extents = self.source_extents();
         let target_extents = match target_points {
             Some(EvaluationTargets::Points(points)) => {
                 Some(ferreus_rbf_utils::get_pointarray_extents(points))
@@ -931,7 +1310,7 @@ impl RBFInterpolator {
         let target_points = EvaluationTargets::Points(target_points);
         let sparse = false;
 
-        let extents = if self.points.nrows() < self.params.direct_eval_threshold {
+        let extents = if self.layout().num_nodes() < self.params.direct_eval_threshold {
             None
         } else {
             Some(self._get_evaluator_union_extents(Some(target_points), None))
@@ -987,7 +1366,7 @@ impl RBFInterpolator {
         let target_points = EvaluationTargets::Points(target_points);
         let sparse = false;
 
-        let extents = if self.points.nrows() < self.params.direct_eval_threshold {
+        let extents = if self.layout().num_nodes() < self.params.direct_eval_threshold {
             None
         } else {
             Some(self._get_evaluator_union_extents(Some(target_points), None))
@@ -1088,8 +1467,7 @@ impl RBFInterpolator {
     /// rbfi.build_evaluator(None);
     /// ```
     pub fn build_evaluator(&mut self, extents: Option<Vec<f64>>) {
-        let requested = extents
-            .unwrap_or_else(|| ferreus_rbf_utils::get_pointarray_extents(self.points.as_mat_ref()));
+        let requested = extents.unwrap_or_else(|| self.source_extents());
         let bounds = self._get_evaluator_union_extents(None, Some(&requested));
         self.evaluator =
             Some(self._setup_evaluator(false, Some(bounds), FmmEvaluatorMode::Leaves, None));
@@ -1521,20 +1899,15 @@ impl RBFInterpolator {
         (interpolated_values, gradients.unwrap())
     }
 
-    /// Build an isosurface using a surface-following, regularised marching tetrahedra algorithm.
+    /// Creates a new [`RBFIsosurfaceBuilder`] for extracting isosurfaces of the interpolant
+    /// using a surface-following, regularised marching tetrahedra algorithm.
     ///
     /// The sampling `resolution` controls sampling lattice density; choose it relative to the
-    /// data scale and desired detail. Multiple `isovalues` may be provided; each
-    /// produces a separate mesh.
+    /// data scale and desired detail.
     ///
     /// ### Parameters
     /// - `extents`: evaluation domain `[minx, miny, minz, maxx, maxy, maxz]`.
     /// - `resolution`: grid step in world units.
-    /// - `isovalue`: level-set to extract.
-    /// - `boundary_closure`: [`BoundaryClosure`] method to use.
-    ///
-    /// ### Returns
-    /// [`Mesh`]
     ///
     /// ### Notes
     /// - Only implemented in 3D.
@@ -1545,42 +1918,32 @@ impl RBFInterpolator {
     /// # let mut rbfi: RBFInterpolator = unimplemented!();
     /// let extents = vec![0.0, 0.0, 0.0, 100.0, 100.0, 100.0]; // [mins..., maxs...]
     /// let resolution = 2.0;
-    /// let iso = 0.0;
-    /// let boundary_closure = BoundaryClosure::None;
-    /// let mesh = rbfi.build_isosurface(&extents, resolution, iso, boundary_closure);
-    /// ```    
-    pub fn build_isosurface(
-        &mut self,
-        extents: &Vec<f64>,
+    ///
+    /// // A single isosurface, with the default options.
+    /// let mesh = rbfi.isosurface_builder(&extents, resolution).build(0.0);
+    ///
+    /// // Several isosurfaces, closed against the extents.
+    /// let meshes = rbfi
+    ///     .isosurface_builder(&extents, resolution)
+    ///     .boundary_closure(BoundaryClosure::CloseNegative)
+    ///     .build_many(&[0.0, 1.0]);
+    /// ```
+    pub fn isosurface_builder<'a>(
+        &'a mut self,
+        extents: &'a [f64],
         resolution: f64,
-        isovalue: f64,
-        boundary_closure: BoundaryClosure,
-    ) -> Mesh {
-        self.build_isosurfaces(extents, resolution, &[isovalue].into(), boundary_closure)
-            .into_iter()
-            .next()
-            .unwrap()
+    ) -> RBFIsosurfaceBuilder<'a> {
+        RBFIsosurfaceBuilder::new(self, extents, resolution)
     }
 
-    /// Convenience wrapper for [`RBFInterpolator::build_isosurface`] that can extract multiple
-    /// meshes from a vec of isovalues at once.
-    ///
-    /// ### Example
-    /// ```no_run
-    /// # use ferreus_rbf::{RBFInterpolator, isosurfacing::BoundaryClosure};
-    /// # let mut rbfi: RBFInterpolator = unimplemented!();
-    /// let extents = vec![0.0, 0.0, 0.0, 100.0, 100.0, 100.0]; // [mins..., maxs...]
-    /// let resolution = 2.0;
-    /// let isos = vec![0.0, 1.0];
-    /// let boundary_closure = BoundaryClosure::None;
-    /// let meshes = rbfi.build_isosurfaces(&extents, resolution, &isos, boundary_closure);
-    /// ```
-    pub fn build_isosurfaces(
+    /// Extracts one isosurface for each of `isovalues`. See [`RBFIsosurfaceBuilder`].
+    fn extract_isosurfaces(
         &mut self,
-        extents: &Vec<f64>,
+        extents: &[f64],
         resolution: f64,
-        isovalues: &Vec<f64>,
+        isovalues: &[f64],
         boundary_closure: BoundaryClosure,
+        refinement_passes: usize,
     ) -> Vec<Mesh> {
         let dimensions = self.points.ncols();
         assert_eq!(dimensions, 3usize, "Only supported for 3D isosurfacing");
@@ -1607,6 +1970,7 @@ impl RBFInterpolator {
         let translation = &self.translation_factor;
         let scale = &self.scale_factor;
         let gt = &self.global_trend;
+        let seed_points = self.source_nodes();
 
         let evaluator = RefCell::new(self.evaluator.as_mut().unwrap());
 
@@ -1650,29 +2014,25 @@ impl RBFInterpolator {
             .clone()
             .map(|sink| sink.into_rmt_progress());
 
-        let seed_points = &self.points;
+        let mut builder = isosurfacing::IsosurfaceBuilder::new(
+            seed_points.as_mat_ref(),
+            extents,
+            resolution,
+            &mut surface_fn,
+        )
+        .gradient_fn(&mut gradient_fn)
+        .cluster_method(ClusterMethod::CurvatureWeighted)
+        .refinement_passes(refinement_passes)
+        .boundary_closure(boundary_closure);
 
-        let mut all_meshes = Vec::new();
-
-        for val in isovalues {
-            let mesh = isosurfacing::build_isosurface(
-                seed_points.as_mat_ref(),
-                extents,
-                resolution,
-                sampling_transform
-                    .as_ref()
-                    .map(|transform| transform.as_ref()),
-                *val,
-                &mut surface_fn,
-                Some(&mut gradient_fn),
-                ClusterMethod::CurvatureWeighted,
-                boundary_closure,
-                progress_callback.as_deref(),
-            );
-            all_meshes.push(mesh);
+        if let Some(transform) = sampling_transform.as_ref() {
+            builder = builder.sampling_transform(transform.as_ref());
+        }
+        if let Some(sink) = progress_callback.as_deref() {
+            builder = builder.progress_callback(sink);
         }
 
-        all_meshes
+        builder.build_many(isovalues)
     }
 
     /// Save this interpolator to a **JSON envelope** `{ format, version, model }`.
@@ -1723,7 +2083,8 @@ impl RBFInterpolator {
     /// extraction, etc.) can report progress.
     ///
     /// ### Validation
-    /// - Fails if `format != JSON_FORMAT_NAME` or `version != JSON_VERSION`.
+    /// - Fails if `format != JSON_FORMAT_NAME` or `version` is not one of the supported
+    ///   versions: the current `JSON_VERSION` and the one before it.
     ///
     /// ### Errors
     /// - Returns `ModelIOError::{Open, Parse, FormatMismatch, VersionMismatch}` as appropriate.
@@ -1762,14 +2123,6 @@ impl RBFInterpolator {
             });
         }
 
-        if env.version != JSON_VERSION {
-            return Err(ModelIOError::VersionMismatch {
-                path: path_ref.to_path_buf(),
-                found: env.version,
-                expected: JSON_VERSION,
-            });
-        }
-
         let mut model = env.model;
         if let Some(sink) = progress {
             model.progress_callback = Some(sink);
@@ -1787,7 +2140,10 @@ impl RBFInterpolator {
 fn _evaluate(evaluator_params: EvaluatorParams) -> Result<(Mat<f64>, Option<Mat<f64>>), FmmError> {
     if let EvaluationTargets::Grid(grid) = evaluator_params.target_points {
         if evaluator_params.global_trend.is_some()
-            || matches!(evaluator_params.evaluator, Evaluator::Direct { .. })
+            || matches!(
+                evaluator_params.evaluator.kernel,
+                KernelEvaluator::Direct { .. }
+            )
         {
             return evaluate_grid_chunks(evaluator_params, grid);
         }
@@ -1804,13 +2160,14 @@ fn _evaluate(evaluator_params: EvaluatorParams) -> Result<(Mat<f64>, Option<Mat<
         (targets, _) => targets,
     };
 
-    let weights = evaluator_params
-        .coefficients
-        .point_coefficients
-        .as_mat_ref();
     let with_gradients = evaluator_params.evaluate_gradients;
-    let (mut values, mut gradients) = match evaluator_params.evaluator {
-        Evaluator::Direct {
+    let Evaluator {
+        kernel,
+        node_weights,
+    } = &mut *evaluator_params.evaluator;
+    let (weights, gradient_weights) = source_weights(evaluator_params.coefficients, node_weights);
+    let (mut values, mut gradients) = match kernel {
+        KernelEvaluator::Direct {
             source_points,
             kernel_params,
             batch_size,
@@ -1821,32 +2178,41 @@ fn _evaluate(evaluator_params: EvaluatorParams) -> Result<(Mat<f64>, Option<Mat<
             },
             source_points.as_mat_ref(),
             weights,
+            gradient_weights,
             kernel_params,
             with_gradients,
             *batch_size,
         )?,
-        Evaluator::Fmm(tree) => match (evaluator_params.evaluator_mode, with_gradients) {
+        KernelEvaluator::Fmm(tree) => match (evaluator_params.evaluator_mode, with_gradients) {
             (FmmEvaluatorMode::Leaves, false) => (
                 match eval_targets {
-                    EvaluationTargets::Points(points) => tree.evaluate_leaves(weights, points)?,
-                    EvaluationTargets::Grid(grid) => tree.evaluate_grid_leaves(weights, grid)?,
+                    EvaluationTargets::Points(points) => {
+                        tree.evaluate_leaves(weights, gradient_weights, points)?
+                    }
+                    EvaluationTargets::Grid(grid) => {
+                        tree.evaluate_grid_leaves(weights, gradient_weights, grid)?
+                    }
                 },
                 None,
             ),
             (FmmEvaluatorMode::Full, false) => (
                 match eval_targets {
-                    EvaluationTargets::Points(points) => tree.evaluate(weights, points)?,
-                    EvaluationTargets::Grid(grid) => tree.evaluate_grid(weights, grid)?,
+                    EvaluationTargets::Points(points) => {
+                        tree.evaluate(weights, gradient_weights, points)?
+                    }
+                    EvaluationTargets::Grid(grid) => {
+                        tree.evaluate_grid(weights, gradient_weights, grid)?
+                    }
                 },
                 None,
             ),
             (FmmEvaluatorMode::Leaves, true) => {
                 let (values, gradients) = match eval_targets {
                     EvaluationTargets::Points(points) => {
-                        tree.evaluate_leaves_with_gradients(weights, points)?
+                        tree.evaluate_leaves_with_gradients(weights, gradient_weights, points)?
                     }
                     EvaluationTargets::Grid(grid) => {
-                        tree.evaluate_grid_leaves_with_gradients(weights, grid)?
+                        tree.evaluate_grid_leaves_with_gradients(weights, gradient_weights, grid)?
                     }
                 };
                 (values, Some(gradients))
@@ -1854,10 +2220,10 @@ fn _evaluate(evaluator_params: EvaluatorParams) -> Result<(Mat<f64>, Option<Mat<
             (FmmEvaluatorMode::Full, true) => {
                 let (values, gradients) = match eval_targets {
                     EvaluationTargets::Points(points) => {
-                        tree.evaluate_with_gradients(weights, points)?
+                        tree.evaluate_with_gradients(weights, gradient_weights, points)?
                     }
                     EvaluationTargets::Grid(grid) => {
-                        tree.evaluate_grid_with_gradients(weights, grid)?
+                        tree.evaluate_grid_with_gradients(weights, gradient_weights, grid)?
                     }
                 };
                 (values, Some(gradients))
@@ -1910,19 +2276,19 @@ fn _evaluate(evaluator_params: EvaluatorParams) -> Result<(Mat<f64>, Option<Mat<
 }
 
 fn evaluator_chunk_size(evaluator: &Evaluator) -> usize {
-    match evaluator {
-        Evaluator::Direct { batch_size, .. } => (*batch_size).max(1),
-        Evaluator::Fmm(tree) => tree.target_chunk_size().max(1),
+    match &evaluator.kernel {
+        KernelEvaluator::Direct { batch_size, .. } => (*batch_size).max(1),
+        KernelEvaluator::Fmm(tree) => tree.target_chunk_size().max(1),
     }
 }
 
 /// Preserve the existing transform/direct evaluator using bounded world-grid chunks.
 fn evaluate_grid_chunks(
-    mut params: EvaluatorParams,
+    params: EvaluatorParams,
     grid: &ferreus_bbfmm::TargetGrid,
 ) -> Result<(Mat<f64>, Option<Mat<f64>>), FmmError> {
     if matches!(params.evaluator_mode, FmmEvaluatorMode::Full) {
-        if let Evaluator::Fmm(tree) = &mut params.evaluator {
+        if let KernelEvaluator::Fmm(tree) = &mut params.evaluator.kernel {
             tree.set_local_coefficients();
         }
     }
@@ -1972,6 +2338,8 @@ fn add_polynomial_terms(
     let coefficients = params.coefficients.poly_coefficients.as_ref().unwrap();
     let polynomial = polynomials::evaluate_monomials(
         points,
+        &[],
+        None,
         &settings.polynomial_degree,
         &settings.basis_size,
         params.translation_factor,
@@ -2071,40 +2439,83 @@ pub(crate) fn fast_matrix_vector_product(
     target_indices: Option<&Vec<usize>>,
     polynomial_matrix: &Option<Mat<f64>>,
     nugget: &f64,
+    layout: SystemLayout,
 ) -> Mat<f64> {
     let mut result: Mat<f64> = Mat::zeros(weights.nrows(), 1);
 
     let weights_len = weights.nrows() - *basis_size;
 
-    let evaluation_indices: Vec<usize>;
-    if target_indices.is_none() {
-        evaluation_indices = (0..weights_len).collect();
-    } else {
-        evaluation_indices = target_indices.unwrap().clone();
-    }
+    // The points and gradient points are the sources of the tree. Rows of the product
+    // with the kernel part of the system matrix are values at the points and gradients
+    // at the gradient points.
+    let node_weights = layout.node_weights(weights);
+    let (source_weights, gradient_weights) = match &node_weights {
+        Some((weights, gradient_weights)) => (weights.as_ref(), Some(gradient_weights.as_ref())),
+        None => (weights, None),
+    };
 
-    fmm_tree.set_weights(weights.as_mat_ref());
-
-    let target_points = ferreus_rbf_utils::select_mat_rows(
-        fmm_tree.source_points().as_mat_ref(),
-        &evaluation_indices,
-    );
-
-    let target_values = fmm_tree
-        .evaluate(weights, target_points.as_mat_ref())
+    fmm_tree
+        .set_weights(source_weights, gradient_weights)
         .unwrap_or_else(panic_on_fmm_error);
 
-    evaluation_indices
-        .iter()
-        .enumerate()
-        .for_each(|(fmm_idx, result_idx)| {
-            result[(*result_idx, 0)] = *target_values.get(fmm_idx, 0);
-            result[(*result_idx, 0)] += weights.get(*result_idx, 0) * nugget;
-            if polynomial_matrix.is_some() {
-                result[(*result_idx, 0)] += &polynomial_matrix.as_ref().unwrap().row(*result_idx)
-                    * &weights.subrows(weights_len, *basis_size).col(0);
+    // A handle to the sources that does not borrow the tree, so that they can be its targets.
+    let nodes = fmm_tree.shared_source_points();
+
+    match target_indices {
+        // Every row: the targets are the sources themselves, the points for the values and
+        // the gradient points for the gradients, so they are passed as they are and the
+        // results are already in the order of the rows.
+        None => {
+            let (n, m, d) = (layout.num_values, layout.num_gradients, layout.dims);
+            let (values, gradients) = fmm_tree
+                .evaluate_values_and_gradients(
+                    source_weights,
+                    gradient_weights,
+                    nodes.as_ref().subrows(0, n),
+                    nodes.as_ref().subrows(n, m),
+                )
+                .unwrap_or_else(panic_on_fmm_error);
+
+            for row in 0..n {
+                result[(row, 0)] = values[(row, 0)];
             }
-        });
+            for node in 0..m {
+                for axis in 0..d {
+                    result[(n + node * d + axis, 0)] = gradients[(node, axis)];
+                }
+            }
+        }
+        Some(rows) => {
+            let targets = layout.row_targets(nodes.as_mat_ref(), rows);
+            let (values, gradients) = fmm_tree
+                .evaluate_values_and_gradients(
+                    source_weights,
+                    gradient_weights,
+                    targets.value_points.as_ref(),
+                    targets.gradient_points.as_ref(),
+                )
+                .unwrap_or_else(panic_on_fmm_error);
+
+            for (&row, value) in rows.iter().zip(targets.gather(&values, &gradients)) {
+                result[(row, 0)] = value;
+            }
+        }
+    }
+
+    let mut add_other_terms = |row: usize| {
+        // The nugget applies to value constraints only.
+        if layout.axis(row).is_none() {
+            result[(row, 0)] += weights.get(row, 0) * nugget;
+        }
+        if let Some(polynomial_matrix) = polynomial_matrix {
+            result[(row, 0)] +=
+                &polynomial_matrix.row(row) * &weights.subrows(weights_len, *basis_size).col(0);
+        }
+    };
+    match target_indices {
+        None => (0..weights_len).for_each(&mut add_other_terms),
+        Some(rows) => rows.iter().copied().for_each(&mut add_other_terms),
+    }
 
     result
 }
@@ -2145,9 +2556,11 @@ struct FittingOrderSelection {
 /// built and measured, and kept only if it meets `target` or at least halves the error. A
 /// lower order is tried only when the first tree already meets `target` and it is at
 /// least [`MIN_FITTING_ORDER_DROP`] lower, and it is kept only if it meets `target` as
-/// well. While the error is still above `target`, the order is raised one step at a time
-/// as long as each step at least halves it: a kernel with a kink, such as a range or a
-/// compact support, stops improving with the order.
+/// well. If it does not, the order is predicted again from its measured error and the next
+/// one up is tried, while that is still at least [`MIN_FITTING_ORDER_DROP`] lower. While
+/// the error is still above `target`, the order is raised one step at a time as long as
+/// each step at least halves it: a kernel with a kink, such as a range or a compact
+/// support, stops improving with the order.
 #[allow(clippy::too_many_arguments)]
 fn select_fitting_order(
     solver: &IterativeSolver,
@@ -2161,7 +2574,8 @@ fn select_fitting_order(
     build_tree: &dyn Fn(usize) -> FmmTree,
     extents: &[f64],
 ) -> FittingOrderSelection {
-    let num_points = points.nrows();
+    let layout = solver.layout;
+    let num_points = layout.num_rows();
     let basis_size = solver.interpolant_settings.basis_size;
     let nugget = solver.interpolant_settings.nugget;
 
@@ -2169,28 +2583,49 @@ fn select_fitting_order(
     let rows: Vec<usize> = (0..num_samples)
         .map(|k| k * num_points / num_samples)
         .collect();
-    let sample_points = ferreus_rbf_utils::select_mat_rows(points, &rows);
+    let targets = layout.row_targets(points, &rows);
 
     // The exact system matrix rows at the samples, applied to each starting weight vector.
     let exact: Vec<Vec<f64>> = starting_weights
         .iter()
         .map(|weights| {
-            let (kernel_sums, _) = ferreus_rbf_utils::evaluate_direct(
-                sample_points.as_ref(),
-                points,
-                weights.subrows(0, num_points),
-                &kernel_params,
-                false,
-                batch_size,
-            )
-            .unwrap_or_else(panic_on_fmm_error);
+            let node_weights = layout.node_weights(weights.as_ref());
+            let (source_weights, gradient_weights) = match &node_weights {
+                Some((weights, gradient_weights)) => {
+                    (weights.as_ref(), Some(gradient_weights.as_ref()))
+                }
+                None => (weights.subrows(0, num_points), None),
+            };
+            let direct = |targets: MatRef<f64>, with_gradients: bool| {
+                ferreus_rbf_utils::evaluate_direct(
+                    targets,
+                    points,
+                    source_weights,
+                    gradient_weights,
+                    &kernel_params,
+                    with_gradients,
+                    batch_size,
+                )
+                .unwrap_or_else(panic_on_fmm_error)
+            };
+            let (values, _) = direct(targets.value_points.as_ref(), false);
+            let gradients = match targets.gradient_points.nrows() {
+                0 => Mat::new(),
+                _ => direct(targets.gradient_points.as_ref(), true).1.unwrap(),
+            };
+            let kernel_sums = targets.gather(&values, &gradients);
 
             rows.iter()
                 .enumerate()
                 .map(|(k, &row)| {
-                    let mut value = kernel_sums[(k, 0)] + weights[(row, 0)] * nugget;
+                    let mut value = kernel_sums[k];
+                    // The nugget applies to value constraints only.
+                    if layout.axis(row).is_none() {
+                        value += weights[(row, 0)] * nugget;
+                    }
                     if let Some(monomials) = &solver.monomial_matrix {
-                        value += monomials.row(row) * weights.subrows(num_points, basis_size).col(0);
+                        value +=
+                            monomials.row(row) * weights.subrows(num_points, basis_size).col(0);
                     }
                     value
                 })
@@ -2223,28 +2658,28 @@ fn select_fitting_order(
     // least halves the error; otherwise the previous tree is restored. A kernel with a
     // kink, such as a range or a compact support, stops improving with the order, and
     // rounding in the weights can set an error floor that a higher order does not lower.
-    let raise = |new_order: usize, order: &mut usize, products: &mut Vec<Mat<f64>>, error: &mut f64| {
-        let (previous_tree, new_products) = rebuild(new_order);
-        let new_error = measure(&new_products);
-        if new_error <= target || new_error <= 0.5 * *error {
-            *order = new_order;
-            *products = new_products;
-            *error = new_error;
-            true
-        } else {
-            *solver.fmm_tree.lock().unwrap() = previous_tree;
-            false
-        }
-    };
+    let raise =
+        |new_order: usize, order: &mut usize, products: &mut Vec<Mat<f64>>, error: &mut f64| {
+            let (previous_tree, new_products) = rebuild(new_order);
+            let new_error = measure(&new_products);
+            if new_error <= target || new_error <= 0.5 * *error {
+                *order = new_order;
+                *products = new_products;
+                *error = new_error;
+                true
+            } else {
+                *solver.fmm_tree.lock().unwrap() = previous_tree;
+                false
+            }
+        };
 
     let mut order = initial_order;
     let mut products = starting_products;
     let mut error = measure(&products);
 
     // Predict the order from the kernel's error ratio between orders.
-    let kernel_error = |order: usize| {
-        FmmTree::interpolation_error_for_order(kernel_params, order, extents)
-    };
+    let kernel_error =
+        |order: usize| FmmTree::interpolation_error_for_order(kernel_params, order, extents);
     let initial_kernel_error = kernel_error(initial_order);
     if error.is_finite() && initial_kernel_error > 0.0 && initial_kernel_error.is_finite() {
         let predicted = FITTING_ORDERS
@@ -2261,15 +2696,31 @@ fn select_fitting_order(
             };
         } else if error <= target && predicted + MIN_FITTING_ORDER_DROP <= order {
             // The current tree already meets the target, so a lower order is only worth a
-            // rebuild when it saves enough, and the current tree is kept if it falls short.
-            let (current_tree, new_products) = rebuild(predicted);
-            let new_error = measure(&new_products);
-            if new_error <= target {
-                order = predicted;
-                products = new_products;
-                error = new_error;
-            } else {
-                *solver.fmm_tree.lock().unwrap() = current_tree;
+            // rebuild when it saves enough. If the predicted order falls short, the order is
+            // predicted again from the error just measured, and the current tree is kept
+            // once no order that saves enough is left to try.
+            let mut candidate = predicted;
+            let mut current_tree = None;
+            loop {
+                let (previous_tree, new_products) = rebuild(candidate);
+                current_tree.get_or_insert(previous_tree);
+                let new_error = measure(&new_products);
+                if new_error <= target {
+                    order = candidate;
+                    products = new_products;
+                    error = new_error;
+                    break;
+                }
+
+                let candidate_kernel_error = kernel_error(candidate);
+                let next = (candidate + 1..order)
+                    .find(|&p| new_error * kernel_error(p) / candidate_kernel_error <= target)
+                    .unwrap_or(order);
+                if next + MIN_FITTING_ORDER_DROP > order {
+                    *solver.fmm_tree.lock().unwrap() = current_tree.take().unwrap();
+                    break;
+                }
+                candidate = next;
             }
         }
     }
@@ -2392,8 +2843,8 @@ fn remove_duplicates(
 }
 
 const JSON_FORMAT_NAME: &str = "ferreus_rbf.json";
-const JSON_VERSION: u32 = 2;
-const SUPPORTED_JSON_VERSIONS: &[u32] = &[1, 2];
+const JSON_VERSION: u32 = 3;
+const SUPPORTED_JSON_VERSIONS: &[u32] = &[2, 3];
 
 /// Borrowing envelope for SAVE (no clone of the model).
 #[derive(Serialize)]
@@ -2583,7 +3034,10 @@ mod duplicate_cutoff_tests {
             let expected = 1000.0 * f64::EPSILON.powf(1.0 / degree);
             let got = cutoff(kernel, 1000.0);
             assert!(got > 0.0, "{kernel:?}: cutoff is zero");
-            assert!((got / expected - 1.0).abs() < 1e-3, "{kernel:?}: {got} vs {expected}");
+            assert!(
+                (got / expected - 1.0).abs() < 1e-3,
+                "{kernel:?}: {got} vs {expected}"
+            );
         }
     }
 
@@ -2605,5 +3059,154 @@ mod duplicate_cutoff_tests {
         // well below 1 for a large extent.
         let got = cutoff(RBFKernelType::ThinPlateSpline, 835.0);
         assert!(got > 0.0 && got < 1e-3, "{got}");
+    }
+}
+
+#[cfg(test)]
+mod global_trend_gradient_tests {
+    use super::*;
+    use crate::config::{DDMParams, FmmParams, SizePolicy};
+    use crate::interpolant_config::{Drift, FittingAccuracy, RBFKernelType};
+
+    /// A smooth field: its values and its gradients at `points`.
+    fn field(points: &Mat<f64>) -> (Mat<f64>, Mat<f64>) {
+        let n = points.nrows();
+        let f = |i: usize| {
+            let (x, y, z) = (points[(i, 0)], points[(i, 1)], points[(i, 2)]);
+            (
+                (2.0 * x).sin() * (1.5 * y).cos() + z * z + 0.5 * z,
+                [
+                    2.0 * (2.0 * x).cos() * (1.5 * y).cos(),
+                    -1.5 * (2.0 * x).sin() * (1.5 * y).sin(),
+                    2.0 * z + 0.5,
+                ],
+            )
+        };
+        (
+            Mat::from_fn(n, 1, |i, _| f(i).0),
+            Mat::from_fn(n, 3, |i, j| f(i).1[j]),
+        )
+    }
+
+    fn trend() -> GlobalTrend {
+        GlobalTrend::Three {
+            dip: 55.0,
+            dip_direction: 200.0,
+            pitch: 30.0,
+            major_ratio: 3.0,
+            semi_major_ratio: 2.0,
+            minor_ratio: 1.0,
+        }
+    }
+
+    fn settings(drift: Drift) -> InterpolantSettings {
+        InterpolantSettings::builder(RBFKernelType::Cubic)
+            .drift(drift)
+            .fitting_accuracy(FittingAccuracy {
+                tolerance: 1e-7,
+                tolerance_type: FittingAccuracyType::Absolute,
+            })
+            .build()
+    }
+
+    /// Parameters for the direct solver and evaluator, or for the FMM with the
+    /// multi-level preconditioner.
+    fn params(iterative: bool) -> Params {
+        let kernel = RBFKernelType::Cubic;
+        match iterative {
+            false => Params::builder(kernel)
+                .naive_solve_threshold(usize::MAX)
+                .direct_eval_threshold(usize::MAX)
+                .build(),
+            true => Params::builder(kernel)
+                .naive_solve_threshold(0)
+                .direct_eval_threshold(0)
+                .ddm_params(DDMParams {
+                    leaf_threshold: 64,
+                    overlap_knn: 16,
+                    coarse_reduction_factor: 4,
+                    coarse_threshold: 200,
+                })
+                .fmm_params(FmmParams {
+                    max_points_per_cell: SizePolicy::Fixed(32),
+                    ..FmmParams::new_defaults(kernel)
+                })
+                .build(),
+        }
+    }
+
+    /// Fits gradient points with a global trend, and the same data transformed by the
+    /// trend beforehand without one. Returns the largest differences of the values and
+    /// of the gradients of the two interpolants, and the largest misfit of the first
+    /// to the gradients it was given.
+    fn compare(
+        drift: Drift,
+        num_points: usize,
+        num_gradient_points: usize,
+        iterative: bool,
+    ) -> (f64, f64, f64) {
+        let points = crate::generate_random_points(num_points, 3, Some(3));
+        let (values, _) = field(&points);
+        let gradient_points = crate::generate_random_points(num_gradient_points, 3, Some(7));
+        let (_, gradients) = field(&gradient_points);
+        let targets = crate::generate_random_points(100, 3, Some(11));
+
+        let trended = RBFInterpolator::builder(points.clone(), values.clone(), settings(drift))
+            .gradient_points(gradient_points.clone(), gradients.clone())
+            .global_trend(trend())
+            .params(params(iterative))
+            .build();
+        let (trended_values, trended_gradients) = trended.evaluate_with_gradients(targets.as_ref());
+        let (_, fitted) = trended.evaluate_with_gradients(gradient_points.as_ref());
+        let misfit = (&fitted - &gradients).norm_max();
+
+        let gt = trended.global_trend.clone().unwrap();
+        let reference = RBFInterpolator::builder(
+            gt.transform_points(points.as_ref()),
+            values,
+            settings(drift),
+        )
+        .gradient_points(
+            gt.transform_points(gradient_points.as_ref()),
+            gt.transform_gradients(gradients.as_ref()),
+        )
+        .params(params(iterative))
+        .build();
+        let (reference_values, reference_gradients) =
+            reference.evaluate_with_gradients(gt.transform_points(targets.as_ref()).as_ref());
+        // Back to gradients in the original coordinates.
+        let reference_gradients = reference_gradients * gt.linear_part(3).transpose();
+
+        (
+            (&trended_values - &reference_values).norm_max(),
+            (&trended_gradients - &reference_gradients).norm_max(),
+            misfit,
+        )
+    }
+
+    #[test]
+    fn direct_solve_matches_transformed_data() {
+        for drift in [Drift::Linear, Drift::Quadratic] {
+            let (values, gradients, misfit) = compare(drift, 20, 60, false);
+            assert!(values < 1e-7, "{drift:?}: value difference {values:e}");
+            assert!(
+                gradients < 1e-7,
+                "{drift:?}: gradient difference {gradients:e}"
+            );
+            assert!(misfit < 1e-7, "{drift:?}: gradient misfit {misfit:e}");
+        }
+    }
+
+    #[test]
+    fn iterative_solve_matches_transformed_data() {
+        for drift in [Drift::Linear, Drift::Quadratic] {
+            let (values, gradients, misfit) = compare(drift, 600, 800, true);
+            assert!(values < 1e-5, "{drift:?}: value difference {values:e}");
+            assert!(
+                gradients < 1e-5,
+                "{drift:?}: gradient difference {gradients:e}"
+            );
+            assert!(misfit < 1e-5, "{drift:?}: gradient misfit {misfit:e}");
+        }
     }
 }

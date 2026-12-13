@@ -9,7 +9,7 @@
 /////////////////////////////////////////////////////////////////////////////////////////////
 
 use faer::{Mat, MatRef, mat};
-use ferreus_rbf::isosurfacing::{BoundaryClosure, ClusterMethod, build_isosurface};
+use ferreus_rbf::isosurfacing::{BoundaryClosure, ClusterMethod, IsosurfaceBuilder};
 use std::env;
 
 /// Nice float formatter for filenames: trims trailing zeros and dots.
@@ -47,18 +47,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut surface_fn = |targets: MatRef<f64>| sphere(targets);
 
     // Extract the isosurface
-    let mesh = build_isosurface(
-        seed_points.as_ref(),
-        &extents,
-        resolution,
-        None,
-        isovalue,
-        &mut surface_fn,
-        None,
-        ClusterMethod::CurvatureWeighted,
-        BoundaryClosure::None,
-        None,
-    );
+    let mesh = IsosurfaceBuilder::new(seed_points.as_ref(), &extents, resolution, &mut surface_fn)
+        .cluster_method(ClusterMethod::CurvatureWeighted)
+        .boundary_closure(BoundaryClosure::None)
+        .build(isovalue);
 
     //Save the isosurface out to an obj file
     let name = format!("isosurface_sphere_{}m", fmt_num(resolution));

@@ -12,16 +12,36 @@ use crate::{
     interpolant_config::{FittingAccuracy, FittingAccuracyType},
     progress::{ProgressMsg, ProgressSink, progress_from_rel},
 };
-use faer::linalg::triangular_solve::solve_upper_triangular_in_place;
-use faer::mat::AsMatRef;
-use faer::{Mat, MatRef, Par};
+use faer::{ColMut, ColRef, mat::AsMatRef, reborrow::ReborrowMut, unzip, zip};
+use faer::{Mat, MatRef};
 use std::sync::Arc;
+
+/// Number of iterations over which the rate of convergence is measured to detect a stall.
+const STALL_WINDOW: usize = 10;
+
+/// Iterations before a stall is looked for, as the residual often falls slowly at first.
+const STALL_MIN_ITERATIONS: usize = 20;
+
+/// The solve is taken to have stalled when, at its present rate of convergence, reaching
+/// the tolerance would take more than this many times the maximum number of iterations.
+const STALL_ITERATION_FACTOR: f64 = 10.0;
 
 /// Flexible GMRES implementation using Saad's algorithm structure.
 ///
-/// This function solves `Ax = b` using restarted FGMRES with optional right preconditioner `M`.
-/// It supports restarts (outer iterations), inner Krylov basis iteration count,
-/// and tracks convergence with optional residual output.
+/// This function solves `Ax = b` using FGMRES without restarts, with optional right
+/// preconditioner `M`. The Krylov basis grows by a vector each iteration, so the residual
+/// never rises and nothing that has been learnt about the system is thrown away, at the
+/// cost of two vectors of storage per iteration.
+///
+/// The residual vector is kept up to date from the Givens rotations, at the cost of one
+/// vector update per iteration and without a matrix-vector product, so that the stopping
+/// criterion is tested exactly every iteration: the largest residual for an absolute
+/// tolerance, and the 2-norm of the residual relative to that of the initial residual for a
+/// relative one.
+///
+/// The solve stops early, reporting it through `callback`, if it has stalled: if at the rate
+/// of convergence over the last [`STALL_WINDOW`] iterations the tolerance is far out of
+/// reach.
 ///
 /// # Parameters
 /// - `a`: Operator function A(x)
@@ -32,10 +52,9 @@ use std::sync::Arc;
 ///   the first preconditioner application and matrix-vector product. `z` is meant to be the
 ///   preconditioner applied to the initial residual (then the iterates are unchanged), but
 ///   FGMRES accepts any direction. Both are scaled by the initial residual norm here.
-/// - `max_outer_iterations`: Maximum restart cycles
-/// - `max_inner_iterations`: Krylov subspace size per restart
+/// - `max_iterations`: Maximum number of iterations
 /// - `tolerance`: Stopping criterion
-/// - `print_iters`: Print residual norms during iterations
+/// - `callback`: Optional sink for the residual of each iteration
 ///
 /// # Returns
 /// - `x`: Approximate solution
@@ -45,8 +64,7 @@ pub fn fgmres<A, M>(
     m: Option<&M>,
     x0: Option<&Mat<f64>>,
     first_direction: Option<(MatRef<f64>, MatRef<f64>)>,
-    max_outer_iterations: usize,
-    max_inner_iterations: usize,
+    max_iterations: usize,
     tolerance: &FittingAccuracy,
     callback: Option<Arc<dyn ProgressSink>>,
 ) -> Mat<f64>
@@ -61,7 +79,7 @@ where
             let r = b - &a(x.as_ref());
             (x, r)
         }
-        false =>  {
+        false => {
             let x = Mat::zeros(n, 1);
             let r = b.clone().to_owned();
             (x, r)
@@ -76,135 +94,166 @@ where
         return x;
     }
 
-    let mut iteration = 1usize;
+    let r_norm = r.norm_l2();
 
-    let mut v = Mat::<f64>::zeros(n, max_inner_iterations + 1);
-    let mut h = Mat::<f64>::zeros(max_inner_iterations + 1, max_inner_iterations);
-    let mut z = Mat::<f64>::zeros(n, max_inner_iterations);
-    let mut g = Mat::<f64>::zeros(max_inner_iterations + 1, 1);
-    let mut cs = Mat::<f64>::zeros(max_inner_iterations, 1);
-    let mut sn = Mat::<f64>::zeros(max_inner_iterations, 1);
+    // The basis vectors and the preconditioned directions are kept as separate columns, so
+    // that adding one never copies those already there.
+    let mut v: Vec<Mat<f64>> = Vec::with_capacity(max_iterations.min(32) + 1);
+    let mut z: Vec<Mat<f64>> = Vec::with_capacity(max_iterations.min(32));
 
-    for outer in 0..max_outer_iterations {
-        if outer > 0 {
-            v.fill(0.0);
-            h.fill(0.0);
-            z.fill(0.0);
-            g.fill(0.0);
-            cs.fill(0.0);
-            sn.fill(0.0);
-        }
-        let r_norm = r.norm_l2();
-        v.col_mut(0).copy_from(&(r.clone() / r_norm).col(0));
-        g[(0, 0)] = r_norm;
+    // Column `j` of the upper triangular factor of the Hessenberg matrix has `j + 1` entries.
+    let mut h: Vec<Vec<f64>> = Vec::new();
+    let mut g: Vec<f64> = vec![r_norm];
+    let mut cs: Vec<f64> = Vec::new();
+    let mut sn: Vec<f64> = Vec::new();
 
-        for j in 0..max_inner_iterations {
-            let mut wj = match (outer, j, first_direction) {
-                (0, 0, Some((z0, az0))) => {
-                    z.col_mut(0).copy_from(&(z0.to_owned() / r_norm).col(0));
-                    az0.to_owned() / r_norm
-                }
-                _ => {
-                    // Apply preconditioner
-                    let vj = v.col(j);
-                    let w = match m {
-                        Some(mfun) => mfun(vj.as_mat_ref().as_col_shape(1)),
-                        None => vj.as_mat_ref().as_col_shape(1).to_owned(),
-                    };
-                    z.col_mut(j).copy_from(&w.col(0));
+    // The 2-norm of the residual after each iteration, for measuring the rate of convergence.
+    let mut residual_norms: Vec<f64> = vec![r_norm];
 
-                    // Apply matvec operator
-                    a(w.as_ref())
-                }
-            };
+    v.push(&r / r_norm);
 
-            // Modified Gram-Schmidt orthogonalization
-            for i in 0..=j {
-                let vi = v.col(i);
-                let hij = vi
-                    .iter()
-                    .zip(wj.col(0).iter())
-                    .map(|(a, b)| a * b)
-                    .sum::<f64>();
-                h[(i, j)] = hij;
-                wj -= &(vi.to_owned() * hij).as_mat();
+    for j in 0..max_iterations {
+        let (zj, mut wj) = match (j, first_direction) {
+            (0, Some((z0, az0))) => (z0.to_owned() / r_norm, az0.to_owned() / r_norm),
+            _ => {
+                // Apply preconditioner
+                let w = match m {
+                    Some(mfun) => mfun(v[j].as_ref()),
+                    None => v[j].clone(),
+                };
+
+                // Apply matvec operator
+                let aw = a(w.as_ref());
+                (w, aw)
             }
+        };
+        z.push(zj);
 
-            let norm = wj.norm_l2();
-            h[(j + 1, j)] = norm;
-
-            // Apply previous Givens rotations
-            if j > 0 {
-                for i in 0..j {
-                    let temp = cs[(i, 0)] * h[(i, j)] + sn[(i, 0)] * h[(i + 1, j)];
-                    h[(i + 1, j)] = -sn[(i, 0)] * h[(i, j)] + cs[(i, 0)] * h[(i + 1, j)];
-                    h[(i, j)] = temp;
-                }
-            }
-
-            // Compute and apply new Givens rotation
-            let (c, s, _r) = givens_rotation(h[(j, j)], h[(j + 1, j)]);
-
-            h[(j, j)] = c * h[(j, j)] + s * h[(j + 1, j)];
-            h[(j + 1, j)] = 0.0;
-
-            let temp = c * g[(j, 0)] + s * g[(j + 1, 0)];
-            g[(j + 1, 0)] = -s * g[(j, 0)] + c * g[(j + 1, 0)];
-            g[(j, 0)] = temp;
-
-            cs[(j, 0)] = c;
-            sn[(j, 0)] = s;
-
-            if norm != 0.0 {
-                v.col_mut(j + 1).copy_from(&(wj / norm).col(0));
-            }
-
-            // Compute residual from rotated g
-            let res_norm = match tolerance.tolerance_type {
-                FittingAccuracyType::Absolute => g[(j + 1, 0)].abs(),
-                FittingAccuracyType::Relative => g[(j + 1, 0)].abs() / beta,
-            };
-
-            if let Some(sink) = &callback {
-                sink.emit(ProgressMsg::SolverIteration {
-                    iter: iteration,
-                    residual: res_norm,
-                    progress: progress_from_rel(res_norm, beta, tolerance.tolerance),
-                });
-            }
-            if !res_norm.is_finite() || res_norm < tolerance.tolerance {
-                x += get_solution(&h, &g, &z, &(j + 1));
-                return x;
-            }
-
-            iteration += 1;
+        // Modified Gram-Schmidt orthogonalization
+        let mut hj = vec![0.0; j + 2];
+        for i in 0..=j {
+            let hij = dot(v[i].col(0), wj.col(0));
+            hj[i] = hij;
+            axpy(&mut wj.col_mut(0), -hij, v[i].col(0));
         }
 
-        // Restart update
-        x += get_solution(&h, &g, &z, &max_inner_iterations);
-        r = b - &a(x.as_ref());
+        let norm = wj.norm_l2();
+        hj[j + 1] = norm;
+
+        // Apply previous Givens rotations
+        for i in 0..j {
+            let temp = cs[i] * hj[i] + sn[i] * hj[i + 1];
+            hj[i + 1] = -sn[i] * hj[i] + cs[i] * hj[i + 1];
+            hj[i] = temp;
+        }
+
+        // Compute and apply new Givens rotation
+        let (c, s, _r) = givens_rotation(hj[j], hj[j + 1]);
+
+        hj[j] = c * hj[j] + s * hj[j + 1];
+        hj.truncate(j + 1);
+
+        let g_next = -s * g[j];
+        g[j] = c * g[j];
+        g.push(g_next);
+
+        let v_next = if norm != 0.0 {
+            wj / norm
+        } else {
+            Mat::zeros(n, 1)
+        };
+
+        // The residual is the last basis vector rotated back through the Givens rotations,
+        // which reduces to this update of the residual of the previous iteration.
+        for (ri, vi) in r.col_mut(0).iter_mut().zip(v_next.col(0).iter()) {
+            *ri = s * s * *ri + c * g_next * *vi;
+        }
+
+        v.push(v_next);
+        h.push(hj);
+        cs.push(c);
+        sn.push(s);
+        residual_norms.push(g_next.abs());
+
+        let iteration = j + 1;
 
         let res_norm = match tolerance.tolerance_type {
             FittingAccuracyType::Absolute => r.norm_max(),
-            FittingAccuracyType::Relative => r.norm_l2() / beta,
+            FittingAccuracyType::Relative => g_next.abs() / beta,
         };
 
-        if res_norm < tolerance.tolerance {
-            break;
+        if let Some(sink) = &callback {
+            sink.emit(ProgressMsg::SolverIteration {
+                iter: iteration,
+                residual: res_norm,
+                progress: progress_from_rel(res_norm, beta, tolerance.tolerance),
+            });
+        }
+
+        // A zero norm is a breakdown, at which the solution is exact in the space built.
+        if !res_norm.is_finite() || res_norm < tolerance.tolerance || norm == 0.0 {
+            x += get_solution(&h, &g, &z, iteration);
+            return x;
+        }
+
+        let stalled = iteration >= STALL_MIN_ITERATIONS && {
+            let rate = (residual_norms[iteration] / residual_norms[iteration - STALL_WINDOW])
+                .powf(1.0 / STALL_WINDOW as f64);
+            let iterations_needed = match rate < 1.0 {
+                true => (tolerance.tolerance / res_norm).ln() / rate.ln(),
+                false => f64::INFINITY,
+            };
+            iterations_needed > STALL_ITERATION_FACTOR * max_iterations as f64
+        };
+
+        if stalled || iteration == max_iterations {
+            if let Some(sink) = &callback {
+                sink.emit(ProgressMsg::Message {
+                    message: format!(
+                        "Solver stopped without converging after {} iterations, {}: residual {:.3e}, tolerance {:.3e}",
+                        iteration,
+                        if stalled { "having stalled" } else { "the most allowed" },
+                        res_norm,
+                        tolerance.tolerance,
+                    ),
+                });
+            }
+            x += get_solution(&h, &g, &z, iteration);
+            return x;
         }
     }
 
     x
 }
 
-fn get_solution(ri: &Mat<f64>, gi: &Mat<f64>, z: &Mat<f64>, i: &usize) -> Mat<f64> {
-    let gi = gi.subrows(0, *i);
-    let hi = ri.submatrix(0, 0, *i, *i);
+/// Returns the dot product of two column vectors.
+fn dot(a: ColRef<f64>, b: ColRef<f64>) -> f64 {
+    a.transpose() * b
+}
 
-    let mut ym = gi.to_owned();
-    solve_upper_triangular_in_place(hi, ym.as_mut(), Par::Seq);
+#[allow(non_snake_case)]
+/// Adds `alpha * x` to the column vector `y`.
+fn axpy(Y: &mut ColMut<f64>, alpha: f64, X: ColRef<f64>) {
+    zip!(&mut Y.rb_mut(), X).for_each(|unzip!(y, x)| *y += alpha * x)
+}
 
-    z.subcols(0, *i) * ym
+/// Returns the update to the solution after `i` iterations: the combination of the
+/// preconditioned directions `z` that minimises the residual.
+fn get_solution(h: &[Vec<f64>], g: &[f64], z: &[Mat<f64>], i: usize) -> Mat<f64> {
+    // Back substitution with the upper triangular factor, held by columns.
+    let mut y = g[..i].to_vec();
+    for col in (0..i).rev() {
+        y[col] /= h[col][col];
+        for row in 0..col {
+            y[row] -= h[col][row] * y[col];
+        }
+    }
+
+    let mut update = Mat::<f64>::zeros(z[0].nrows(), 1);
+    for (zi, yi) in z.iter().zip(y.iter()) {
+        axpy(&mut update.col_mut(0), *yi, zi.col(0));
+    }
+    update
 }
 
 /// Compute a Givens rotation: given scalars `f` and `g`,
@@ -308,6 +357,158 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    /// Collects what the solver reports.
+    #[derive(Default, Debug)]
+    struct Recorder {
+        residuals: Mutex<Vec<f64>>,
+        messages: Mutex<Vec<String>>,
+    }
+
+    impl ProgressSink for Recorder {
+        fn emit(&self, msg: ProgressMsg) {
+            match msg {
+                ProgressMsg::SolverIteration { residual, .. } => {
+                    self.residuals.lock().unwrap().push(residual)
+                }
+                ProgressMsg::Message { message } => self.messages.lock().unwrap().push(message),
+                _ => {}
+            }
+        }
+    }
+
+    fn test_system(n: usize) -> (Mat<f64>, Mat<f64>) {
+        let a_mat = Mat::from_fn(n, n, |i, j| {
+            if i == j {
+                4.0 + i as f64 * 0.1
+            } else {
+                1.0 / (1.0 + (i as f64 - j as f64).abs())
+            }
+        });
+        let b = Mat::from_fn(n, 1, |i, _| (i as f64 * 0.7).sin());
+        (a_mat, b)
+    }
+
+    /// The residual reported each iteration, which is kept up to date from the Givens
+    /// rotations, is the residual of the solution that stopping there returns, in the norm
+    /// of the tolerance: the largest residual for an absolute tolerance, and the 2-norm
+    /// relative to that of the right-hand side for a relative one.
+    #[test]
+    fn reported_residual_is_the_true_residual() {
+        let n = 60;
+        let (a_mat, b) = test_system(n);
+        let a = |x: MatRef<f64>| &a_mat * x;
+        let m = |r: MatRef<f64>| Mat::from_fn(n, 1, |i, _| r[(i, 0)] / a_mat[(i, i)]);
+
+        for tolerance_type in [FittingAccuracyType::Absolute, FittingAccuracyType::Relative] {
+            // A tolerance that is never met, so each solve runs for all of its iterations.
+            let tolerance = FittingAccuracy {
+                tolerance: 1e-300,
+                tolerance_type,
+            };
+            for iterations in 1..=12 {
+                let recorder = Arc::new(Recorder::default());
+                let x = fgmres(
+                    &a,
+                    b.as_ref(),
+                    Some(&m),
+                    None,
+                    None,
+                    iterations,
+                    &tolerance,
+                    Some(recorder.clone()),
+                );
+                let reported = *recorder.residuals.lock().unwrap().last().unwrap();
+                let residual = &b - &a_mat * &x;
+                let actual = match tolerance_type {
+                    FittingAccuracyType::Absolute => residual.norm_max(),
+                    FittingAccuracyType::Relative => residual.norm_l2() / b.norm_l2(),
+                };
+                assert!(
+                    (reported - actual).abs() <= 1e-12,
+                    "iteration {iterations}: reported {reported:e}, actual {actual:e}"
+                );
+            }
+        }
+    }
+
+    /// An absolute tolerance stops the solve at the first iteration whose largest residual
+    /// is within it.
+    #[test]
+    fn absolute_tolerance_stops_at_the_first_iteration_within_it() {
+        let n = 60;
+        let (a_mat, b) = test_system(n);
+        let a = |x: MatRef<f64>| &a_mat * x;
+        let tolerance = FittingAccuracy {
+            tolerance: 1e-6,
+            tolerance_type: FittingAccuracyType::Absolute,
+        };
+
+        let recorder = Arc::new(Recorder::default());
+        let no_precon: Option<&fn(MatRef<f64>) -> Mat<f64>> = None;
+        let x = fgmres(
+            &a,
+            b.as_ref(),
+            no_precon,
+            None,
+            None,
+            100,
+            &tolerance,
+            Some(recorder.clone()),
+        );
+
+        let residuals = recorder.residuals.lock().unwrap();
+        assert!((&b - &a_mat * &x).norm_max() < tolerance.tolerance);
+        assert!(*residuals.last().unwrap() < tolerance.tolerance);
+        assert!(
+            residuals[..residuals.len() - 1]
+                .iter()
+                .all(|r| *r >= tolerance.tolerance)
+        );
+        assert!(recorder.messages.lock().unwrap().is_empty());
+    }
+
+    /// A solve that cannot converge stops once it has stalled, well before the most
+    /// iterations allowed, and says so.
+    #[test]
+    fn stalled_solve_stops_early() {
+        // A singular operator, with a right-hand side that is mostly outside its range.
+        let n = 200;
+        let a = |x: MatRef<f64>| {
+            Mat::from_fn(n, 1, |i, _| {
+                if i < n / 2 {
+                    (1.0 + i as f64) * x[(i, 0)]
+                } else {
+                    0.0
+                }
+            })
+        };
+        let b = Mat::from_fn(n, 1, |_, _| 1.0);
+        let tolerance = FittingAccuracy {
+            tolerance: 1e-8,
+            tolerance_type: FittingAccuracyType::Relative,
+        };
+
+        let recorder = Arc::new(Recorder::default());
+        let no_precon: Option<&fn(MatRef<f64>) -> Mat<f64>> = None;
+        fgmres(
+            &a,
+            b.as_ref(),
+            no_precon,
+            None,
+            None,
+            100,
+            &tolerance,
+            Some(recorder.clone()),
+        );
+
+        let iterations = recorder.residuals.lock().unwrap().len();
+        let messages = recorder.messages.lock().unwrap();
+        assert!(iterations < 100, "ran for {iterations} iterations");
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].contains("stalled"), "{}", messages[0]);
+    }
 
     /// Seeding FGMRES with the preconditioned right-hand side and its product reproduces
     /// the iterates of a zero initial guess, while skipping those two operator applications.
@@ -315,7 +516,11 @@ mod tests {
     fn first_direction_matches_zero_start() {
         let n = 40;
         let a_mat = Mat::from_fn(n, n, |i, j| {
-            if i == j { 4.0 + i as f64 * 0.1 } else { 1.0 / (1.0 + (i as f64 - j as f64).abs()) }
+            if i == j {
+                4.0 + i as f64 * 0.1
+            } else {
+                1.0 / (1.0 + (i as f64 - j as f64).abs())
+            }
         });
         let b = Mat::from_fn(n, 1, |i, _| (i as f64 * 0.7).sin());
         let a = |x: MatRef<f64>| &a_mat * x;
@@ -326,7 +531,7 @@ mod tests {
             tolerance_type: FittingAccuracyType::Relative,
         };
 
-        let zero_start = fgmres(&a, b.as_ref(), Some(&m), None, None, 20, 5, &tolerance, None);
+        let zero_start = fgmres(&a, b.as_ref(), Some(&m), None, None, 100, &tolerance, None);
 
         let z0 = m(b.as_ref());
         let az0 = a(z0.as_ref());
@@ -336,8 +541,7 @@ mod tests {
             Some(&m),
             None,
             Some((z0.as_ref(), az0.as_ref())),
-            20,
-            5,
+            100,
             &tolerance,
             None,
         );

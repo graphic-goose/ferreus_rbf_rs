@@ -1,3 +1,14 @@
+/////////////////////////////////////////////////////////////////////////////////////////////
+//
+// Tests that the default FMM settings meet the fitting tolerance and agree with direct
+// evaluation.
+//
+// Created on: 10 Dec 2026     Author: Daniel Owen
+//
+// Copyright (c) 2026, Maptek Pty Ltd. All rights reserved. Licensed under the MIT License.
+//
+/////////////////////////////////////////////////////////////////////////////////////////////
+
 //! Verifies that the default FMM settings (a measured fitting order, which the evaluator
 //! reuses) are sufficient for the solver to meet the
 //! fitting tolerance, and for the FMM evaluator to agree with direct evaluation of the

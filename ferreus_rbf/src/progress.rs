@@ -120,12 +120,19 @@ where
 /// Calculates the percentage progress of the solver based on the
 /// current residual and the requested accuracy tolerance. Returns
 /// the percentage as a value between [0, 1].
+///
+/// There is no progress to measure towards a target that the starting residual already
+/// meets, nor while the residual is above the one it started from: both are reported as
+/// 0 until the target is met.
 #[inline]
 pub(crate) fn progress_from_rel(current_res: f64, start_res: f64, target_res: f64) -> f64 {
     if current_res <= target_res {
         1.0
+    } else if start_res <= target_res {
+        0.0
     } else {
-        (start_res.log10() - current_res.log10()) / (start_res.log10() - target_res.log10())
+        ((start_res.log10() - current_res.log10()) / (start_res.log10() - target_res.log10()))
+            .clamp(0.0, 1.0)
     }
 }
 
@@ -143,6 +150,18 @@ mod tests {
         fn emit(&self, msg: ProgressMsg) {
             self.messages.lock().unwrap().push(msg);
         }
+    }
+
+    #[test]
+    fn progress_stays_between_zero_and_one() {
+        // Halfway, in orders of magnitude, from the start to the target.
+        assert!((progress_from_rel(1e-2, 1.0, 1e-4) - 0.5).abs() < 1e-12);
+        assert_eq!(progress_from_rel(1e-5, 1.0, 1e-4), 1.0);
+        // A residual above the one the solver started from.
+        assert_eq!(progress_from_rel(2.0, 1.0, 1e-4), 0.0);
+        // A target that the starting residual already meets.
+        assert_eq!(progress_from_rel(1.7e-2, 6.8e-3, 1e-2), 0.0);
+        assert_eq!(progress_from_rel(6.8e-3, 6.8e-3, 1e-2), 1.0);
     }
 
     #[test]

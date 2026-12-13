@@ -17,6 +17,7 @@ use rand::{Rng, SeedableRng};
 use std::error::Error;
 use std::fmt::Debug;
 use std::fs::File;
+use std::ops::Range;
 
 /// Round a value down to the nearest multiple of resolution
 pub(crate) fn round_down(value: &f64, resolution: &f64) -> f64 {
@@ -333,4 +334,162 @@ pub fn scale_points(points: &mut Mat<f64>, translation_factor: &[f64], scale_fac
             *element = (*element - translation_factor[col_idx]) / scale_factor[col_idx];
         });
     });
+}
+
+/// Rows of an RBF system that may have gradient points as well as points.
+///
+/// The interpolant matches a value at each of the `N` points and a gradient at each of
+/// the `M` gradient points:
+///
+/// ```text
+/// s(x) = sum_j lambda_j phi(x - x_j) - sum_k beta_k . grad phi(x - g_k) + p(x)
+/// ```
+///
+/// The *nodes* are the points followed by the gradient points. The system has a row, and
+/// an unknown, for each point, in order, followed by one for each axis of each gradient
+/// point, grouped by gradient point. Without gradient points the rows are the nodes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SystemLayout {
+    /// Number of points, each with a value.
+    pub num_values: usize,
+
+    /// Number of gradient points.
+    pub num_gradients: usize,
+
+    /// Spatial dimensions.
+    pub dims: usize,
+}
+
+/// Targets to evaluate for a set of rows of a system, see [`SystemLayout::row_targets`].
+pub(crate) struct RowTargets {
+    /// Points of the rows that are values.
+    pub value_points: Mat<f64>,
+
+    /// Gradient points of the rows that are derivatives, each of them once.
+    pub gradient_points: Mat<f64>,
+
+    /// For each row, its row in the values, or its row and axis in the gradients.
+    lookup: Vec<(usize, Option<usize>)>,
+}
+
+impl RowTargets {
+    /// The entry of each row from the `values` at the value points and the `gradients`
+    /// at the gradient points.
+    pub fn gather(&self, values: &Mat<f64>, gradients: &Mat<f64>) -> Vec<f64> {
+        self.lookup
+            .iter()
+            .map(|&(row, axis)| match axis {
+                None => values[(row, 0)],
+                Some(axis) => gradients[(row, axis)],
+            })
+            .collect()
+    }
+}
+
+impl SystemLayout {
+    /// Number of rows of the system, without its polynomial rows.
+    pub fn num_rows(&self) -> usize {
+        self.num_values + self.num_gradients * self.dims
+    }
+
+    /// Number of nodes.
+    pub fn num_nodes(&self) -> usize {
+        self.num_values + self.num_gradients
+    }
+
+    /// The axis a row differentiates along, or `None` for a value.
+    #[inline(always)]
+    pub fn axis(&self, row: usize) -> Option<usize> {
+        (row >= self.num_values).then(|| (row - self.num_values) % self.dims)
+    }
+
+    /// The node of a row.
+    #[inline(always)]
+    pub fn node(&self, row: usize) -> usize {
+        if row < self.num_values {
+            row
+        } else {
+            self.num_values + (row - self.num_values) / self.dims
+        }
+    }
+
+    /// The rows of a node.
+    pub fn rows_of(&self, node: usize) -> Range<usize> {
+        if node < self.num_values {
+            node..node + 1
+        } else {
+            let start = self.num_values + (node - self.num_values) * self.dims;
+            start..start + self.dims
+        }
+    }
+
+    /// The rows of `nodes`, grouped by node in the order given.
+    pub fn node_rows(&self, nodes: &[usize]) -> Vec<usize> {
+        nodes.iter().flat_map(|&node| self.rows_of(node)).collect()
+    }
+
+    /// The axis of each of `rows`, or nothing when no row of the system has one.
+    pub fn axes(&self, rows: &[usize]) -> Vec<Option<usize>> {
+        if self.num_gradients == 0 {
+            return Vec::new();
+        }
+        rows.iter().map(|&row| self.axis(row)).collect()
+    }
+
+    /// Coordinates of each of `rows`, from those of the nodes.
+    pub fn row_points(&self, nodes: MatRef<f64>, rows: &[usize]) -> Mat<f64> {
+        Mat::from_fn(rows.len(), nodes.ncols(), |i, j| {
+            nodes[(self.node(rows[i]), j)]
+        })
+    }
+
+    /// Weight and gradient weight of each node for the `weights` of the rows. `None`
+    /// without gradient points, when the weights of the rows are those of the nodes.
+    pub fn node_weights(&self, weights: MatRef<f64>) -> Option<(Mat<f64>, Mat<f64>)> {
+        if self.num_gradients == 0 {
+            return None;
+        }
+        let (n, d) = (self.num_values, self.dims);
+        Some((
+            Mat::from_fn(self.num_nodes(), 1, |i, _| {
+                if i < n { weights[(i, 0)] } else { 0.0 }
+            }),
+            Mat::from_fn(self.num_nodes(), d, |i, a| {
+                if i < n {
+                    0.0
+                } else {
+                    weights[(n + (i - n) * d + a, 0)]
+                }
+            }),
+        ))
+    }
+
+    /// The targets that give `rows` of a product with the kernel part of the system
+    /// matrix: values at the points, and gradients at the gradient points.
+    pub fn row_targets(&self, nodes: MatRef<f64>, rows: &[usize]) -> RowTargets {
+        let mut value_nodes = Vec::new();
+        let mut gradient_nodes: Vec<usize> = Vec::new();
+        let lookup = rows
+            .iter()
+            .map(|&row| match self.axis(row) {
+                None => {
+                    value_nodes.push(row);
+                    (value_nodes.len() - 1, None)
+                }
+                Some(axis) => {
+                    // Consecutive rows of a gradient point share one target.
+                    if gradient_nodes.last() != Some(&self.node(row)) {
+                        gradient_nodes.push(self.node(row));
+                    }
+                    (gradient_nodes.len() - 1, Some(axis))
+                }
+            })
+            .collect();
+
+        RowTargets {
+            value_points: ferreus_rbf_utils::select_mat_rows(nodes, &value_nodes),
+            gradient_points: ferreus_rbf_utils::select_mat_rows(nodes, &gradient_nodes),
+            lookup,
+        }
+    }
 }

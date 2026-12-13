@@ -9,7 +9,7 @@
 /////////////////////////////////////////////////////////////////////////////////////////////
 
 use faer::{Mat, MatRef, mat, row};
-use ferreus_rmt::{self, BoundaryClosure, ClusterMethod};
+use ferreus_rmt::{BoundaryClosure, ClusterMethod, IsosurfaceBuilder};
 
 pub fn sphere(pts: MatRef<'_, f64>) -> Mat<f64> {
     Mat::<f64>::from_fn(pts.nrows(), 1, |r, _| {
@@ -54,18 +54,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let seed_points = mat![[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0],];
 
-    let mesh = ferreus_rmt::build_isosurface(
-        seed_points.as_ref(),
-        &extents,
-        resolution,
-        None,
-        isovalue,
-        &mut surface_fn,
-        Some(&mut gradient_fn),
-        ClusterMethod::CurvatureWeighted,
-        BoundaryClosure::None,
-        None,
-    );
+    let mesh = IsosurfaceBuilder::new(seed_points.as_ref(), &extents, resolution, &mut surface_fn)
+        .gradient_fn(&mut gradient_fn)
+        .cluster_method(ClusterMethod::CurvatureWeighted)
+        .boundary_closure(BoundaryClosure::None)
+        .build(isovalue);
 
     //Save the isosurface out to an obj file
     let name = "sphere";

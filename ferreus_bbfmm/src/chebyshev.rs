@@ -1038,61 +1038,65 @@ pub fn precompute_approximation_operators<K: KernelFunction + Send + Sync>(
     };
 
     // Compress the operator of every (level, reference vector) pair in parallel.
-    let blocks: Vec<(usize, usize, (Mat<f64>, Mat<f64>), Option<(Mat<f64>, Mat<f64>)>)> =
-        operator_levels
-            .iter()
-            .flat_map(|&level| (0..num_reference_cells).map(move |i| (level, i)))
-            .collect::<Vec<_>>()
-            .into_par_iter()
-            .map(|(level, i)| {
-                // Length of the cell at the current level.
-                let cell_length_level = radius / (2usize.pow(level as u32 - 1)) as f64;
+    let blocks: Vec<(
+        usize,
+        usize,
+        (Mat<f64>, Mat<f64>),
+        Option<(Mat<f64>, Mat<f64>)>,
+    )> = operator_levels
+        .iter()
+        .flat_map(|&level| (0..num_reference_cells).map(move |i| (level, i)))
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .map(|(level, i)| {
+            // Length of the cell at the current level.
+            let cell_length_level = radius / (2usize.pow(level as u32 - 1)) as f64;
 
-                let target_points =
-                    generate_chebyshev_target_points(&nodes, &dimensions, &cell_length_level);
-                let source_points = generate_chebyshev_source_points(
-                    &nodes,
-                    reference_m2l_vectors.row(i),
-                    &interpolation_order,
-                    &dimensions,
-                    &cell_length_level,
-                );
+            let target_points =
+                generate_chebyshev_target_points(&nodes, &dimensions, &cell_length_level);
+            let source_points = generate_chebyshev_source_points(
+                &nodes,
+                reference_m2l_vectors.row(i),
+                &interpolation_order,
+                &dimensions,
+                &cell_length_level,
+            );
 
-                let epsilon = compression_tolerance(interpolation_order);
+            let epsilon = compression_tolerance(interpolation_order);
 
-                // A pair that the breakpoint of a piecewise kernel cuts uses the
-                // kernel's outer formula, which is smooth; the s_lists and c_lists add
-                // the correction.
-                let cut = breakpoint.is_some_and(|breakpoint| {
-                    let vector: Vec<i32> = reference_m2l_vectors.row(i).iter().copied().collect();
-                    breakpoint_side_of_vector(&vector, cell_length_level, breakpoint)
-                        == BreakpointSide::Cut
-                });
-                let operator = match cut {
-                    true => compress_m2l_operator(
-                        &OuterFormula(kernel),
-                        &source_points,
-                        &target_points,
-                        compression_type,
-                        correction_tolerance(epsilon),
-                    ),
-                    false => compress_m2l_operator(
-                        kernel,
-                        &source_points,
-                        &target_points,
-                        compression_type,
-                        epsilon,
-                    ),
-                };
+            // A pair that the breakpoint of a piecewise kernel cuts uses the
+            // kernel's outer formula, which is smooth; the s_lists and c_lists add
+            // the correction.
+            let cut = breakpoint.is_some_and(|breakpoint| {
+                let vector: Vec<i32> = reference_m2l_vectors.row(i).iter().copied().collect();
+                breakpoint_side_of_vector(&vector, cell_length_level, breakpoint)
+                    == BreakpointSide::Cut
+            });
+            let operator = match cut {
+                true => compress_m2l_operator(
+                    &OuterFormula(kernel),
+                    &source_points,
+                    &target_points,
+                    compression_type,
+                    correction_tolerance(epsilon),
+                ),
+                false => compress_m2l_operator(
+                    kernel,
+                    &source_points,
+                    &target_points,
+                    compression_type,
+                    epsilon,
+                ),
+            };
 
-                // The r^degree operator of a log-homogeneous kernel, in factored form.
-                let log_operator = log_degree.map(|degree| {
-                    power_operator_factors(degree, &source_points, &target_points, epsilon)
-                });
+            // The r^degree operator of a log-homogeneous kernel, in factored form.
+            let log_operator = log_degree.map(|degree| {
+                power_operator_factors(degree, &source_points, &target_points, epsilon)
+            });
 
-                (level, i, operator, log_operator)
-            })
-            .collect();
+            (level, i, operator, log_operator)
+        })
+        .collect();
 
     let mut truncated_u: HashMap<usize, HashMap<usize, Mat<f64>>> = HashMap::new();
     let mut truncated_vt: HashMap<usize, HashMap<usize, Mat<f64>>> = HashMap::new();
@@ -1226,7 +1230,10 @@ pub(crate) fn correction_key(
     let mut reference_vector = [0; 3];
     reference_vector[..sizes.len()].copy_from_slice(&sizes);
 
-    ((level, source_level, reference_vector), permutation_case(&vector))
+    (
+        (level, source_level, reference_vector),
+        permutation_case(&vector),
+    )
 }
 
 /// Stride for spreading kernel samples over all point pairs: Knuth's multiplicative
@@ -1283,9 +1290,16 @@ fn compress_correction_operator<K: KernelFunction>(
             .for_each(|(axis, x)| *x += reference_vector[axis] as f64 * half_side);
     });
 
-    let outer_size =
-        sampled_kernel_size(&OuterFormula(kernel), &target_cell_points, &source_cell_points);
-    let size = sampled_kernel_size(&Correction(kernel), &target_cell_points, &source_cell_points);
+    let outer_size = sampled_kernel_size(
+        &OuterFormula(kernel),
+        &target_cell_points,
+        &source_cell_points,
+    );
+    let size = sampled_kernel_size(
+        &Correction(kernel),
+        &target_cell_points,
+        &source_cell_points,
+    );
     if size <= epsilon * outer_size {
         return None;
     }
@@ -1337,7 +1351,10 @@ fn compress_m2l_operator<K: KernelFunction>(
             // i.e. The target_points input for the function needs to be the Chebyshev source_points and
             // the source_points input for the function needs to be the Chebyshev target_points.
             let matrix_subset_generator =
-                |rows_start: &usize, rows_end: &usize, columns_start: &usize, columns_end: &usize| {
+                |rows_start: &usize,
+                 rows_end: &usize,
+                 columns_start: &usize,
+                 columns_end: &usize| {
                     utils::get_a_matrix_subset(
                         source_points,
                         target_points,
@@ -1428,7 +1445,11 @@ struct PowerKernel {
 
 impl KernelFunction for PowerKernel {
     fn evaluate(&self, target: RowRef<f64>, source: RowRef<f64>) -> f64 {
-        let r2: f64 = target.iter().zip(source.iter()).map(|(t, s)| (t - s) * (t - s)).sum();
+        let r2: f64 = target
+            .iter()
+            .zip(source.iter())
+            .map(|(t, s)| (t - s) * (t - s))
+            .sum();
         r2.powf(0.5 * self.degree as f64)
     }
 }
@@ -1612,7 +1633,11 @@ mod tests {
 
             for (index, vector) in all_m2l_vectors.row_iter().enumerate() {
                 let vector: Vec<i32> = vector.iter().copied().collect();
-                assert_eq!(permutation_case(&vector), permutation_lookups[index], "{vector:?}");
+                assert_eq!(
+                    permutation_case(&vector),
+                    permutation_lookups[index],
+                    "{vector:?}"
+                );
             }
         }
     }

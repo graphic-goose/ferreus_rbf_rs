@@ -14,7 +14,7 @@ use ferreus_rbf::{
     interpolant_config::{
         FittingAccuracy, FittingAccuracyType, InterpolantSettings, RBFKernelType,
     },
-    isosurfacing::{BoundaryClosure, ClusterMethod, build_isosurface},
+    isosurfacing::{BoundaryClosure, ClusterMethod, IsosurfaceBuilder},
     progress::{ProgressMsg, ProgressSink, ProgressSinkExt, closure_sink},
 };
 use ferreus_rbf_utils;
@@ -188,18 +188,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rmt_callback = callback.clone().into_rmt_progress();
 
     // surface_fn shifts the RBF by isovalue, so the combined clipped field is surfaced at 0.
-    let mesh = build_isosurface(
+    let mesh = IsosurfaceBuilder::new(
         source_points.as_ref(),
         &extents,
         resolution,
-        None,
-        0.0,
         &mut surface_fn,
-        None,
-        ClusterMethod::CurvatureWeighted,
-        BoundaryClosure::ClosePositive,
-        Some(rmt_callback.as_ref()),
-    );
+    )
+    .cluster_method(ClusterMethod::CurvatureWeighted)
+    .boundary_closure(BoundaryClosure::ClosePositive)
+    .progress_callback(rmt_callback.as_ref())
+    .build(0.0);
 
     // Save the isosurface out to an obj file.
     let name = format!(

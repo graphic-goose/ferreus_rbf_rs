@@ -32,6 +32,9 @@ pub enum FmmError {
     /// Gradient evaluation was requested but the kernel does not provide a gradient implementation.
     KernelDoesNotSupportGradients,
 
+    /// Gradient weights were given but the kernel does not provide a Hessian implementation.
+    KernelDoesNotSupportHessians,
+
     InvalidTargets(&'static str),
 }
 
@@ -46,6 +49,10 @@ impl fmt::Display for FmmError {
             FmmError::KernelDoesNotSupportGradients => write!(
                 f,
                 "FMM evaluation failed: gradient evaluation requested but kernel does not support gradients"
+            ),
+            FmmError::KernelDoesNotSupportHessians => write!(
+                f,
+                "FMM evaluation failed: gradient weights were given but kernel does not support Hessians"
             ),
             FmmError::InvalidTargets(reason) => {
                 write!(f, "Invalid evaluation targets: {reason}")
@@ -103,7 +110,6 @@ pub fn interpolation_error_for_order<K: KernelFunction + Sync>(
     let (_, radius) = morton::calculate_tree_center_and_radius(&extents.to_vec());
     chebyshev::interpolation_error_for_order(kernel, order, extents.len() / 2, radius)
 }
-
 
 /// Supported M2L operator compression methods.
 #[derive(Debug, Copy, Clone)]
@@ -198,6 +204,10 @@ impl LeafTargetIndices {
         }
     }
 }
+
+/// Largest number of elements in the matrices that transfer a chunk of the points of a
+/// leaf to its multipole coefficients, which each worker holds while it works on a leaf.
+const P2M_TRANSFER_ELEMENTS: usize = 1 << 21;
 
 /// Represents the tree and interaction lists used in the Fast Multipole Method (FMM).
 ///
@@ -601,14 +611,144 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
 
     /// Performs an upward pass of the tree to set the multipole coefficients.
     ///
+    /// Sources may carry a gradient weight as well as a weight. A source `y` with weight
+    /// `w` and gradient weight `b` contributes `w K(x - y) - b . grad K(x - y)` at a target
+    /// `x`, where the gradient is with respect to the target. Its gradient at the target is
+    /// therefore `w grad K(x - y) - hess K(x - y) b`. Together with evaluating values,
+    /// gradients, or both at the targets, this gives sums of the kernel, of its gradient
+    /// and of its Hessian.
+    ///
+    /// Pass the same `weights` and `gradient_weights` to the evaluations that follow.
+    ///
     /// # Arguments
     /// * `weights`: Matrix of shape (N, K), where N is the number of source points and K is the number of right-hand sides
     ///              to evaluate, containing source point weights (values)
-    pub fn set_weights(&mut self, weights: MatRef<f64>) {
+    /// * `gradient_weights`: Optional matrix of shape (N, K x D), where D is the dimensionality, laid out as
+    ///              `[rhs0_dx, rhs0_dy, rhs0_dz, rhs1_dx, ...]`, truncated to the tree dimensionality.
+    ///
+    /// # Errors
+    /// * [`FmmError::KernelDoesNotSupportHessians`]: If gradient weights are given and the kernel
+    ///   does not support Hessian evaluation.
+    pub fn set_weights(
+        &mut self,
+        weights: MatRef<f64>,
+        gradient_weights: Option<MatRef<f64>>,
+    ) -> Result<(), FmmError> {
+        self.check_gradient_weights(weights, gradient_weights)?;
+
         self.nrhs = weights.ncols();
         self.reset_multipole_coefficients();
 
-        self.upward_pass(&weights);
+        self.upward_pass(&weights, gradient_weights);
+
+        Ok(())
+    }
+
+    /// Checks the shape of gradient weights and that the kernel supports them.
+    fn check_gradient_weights(
+        &self,
+        weights: MatRef<f64>,
+        gradient_weights: Option<MatRef<f64>>,
+    ) -> Result<(), FmmError> {
+        let Some(gradient_weights) = gradient_weights else {
+            return Ok(());
+        };
+
+        let dims = self.dimensions as usize;
+        assert_eq!(
+            gradient_weights.shape(),
+            (weights.nrows(), weights.ncols() * dims),
+            "gradient weights must have shape (N, K x D)"
+        );
+
+        if self.source_points.nrows() > 0 {
+            let source = self.source_points.row(0);
+            let (mut gradient, mut hessian) = ([0.0; 3], [0.0; 9]);
+            let supported = self
+                .kernel
+                .evaluate_value_gradient_hessian(
+                    source,
+                    source,
+                    &mut gradient[..dims],
+                    &mut hessian[..dims * dims],
+                )
+                .is_some();
+            // The correction of a piecewise kernel has no Hessian.
+            if !supported || K::PIECEWISE {
+                return Err(FmmError::KernelDoesNotSupportHessians);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Performs a single downward pass of the tree and evaluates the values at
+    /// `value_targets` and the gradients at `gradient_targets`.
+    ///
+    /// Either set of targets may be empty, to evaluate just values or just gradients.
+    /// With gradient weights (see [`FmmTree::set_weights`]), this evaluates each block of a Hermite interpolation matrix-vector product in one call.
+    ///
+    /// # Arguments
+    /// * `weights`: Matrix of shape (N, K) of the source point weights last set on the tree.
+    /// * `gradient_weights`: Matrix of shape (N, K x D) of the source point gradient weights
+    ///              last set on the tree, if any.
+    /// * `value_targets`: Matrix of shape (M, D) of the points to evaluate values at.
+    /// * `gradient_targets`: Matrix of shape (G, D) of the points to evaluate gradients at.
+    ///
+    /// # Returns
+    /// * `target_values` : Matrix of shape (M, K).
+    /// * `gradients` : Matrix of shape `(G, K * D)`, laid out as
+    ///     `[rhs0_dx, rhs0_dy, rhs0_dz, rhs1_dx, ...]`, truncated to the tree dimensionality.
+    pub fn evaluate_values_and_gradients(
+        &mut self,
+        weights: MatRef<f64>,
+        gradient_weights: Option<MatRef<f64>>,
+        value_targets: MatRef<f64>,
+        gradient_targets: MatRef<f64>,
+    ) -> Result<(Mat<f64>, Mat<f64>), FmmError> {
+        self.check_gradient_weights(weights, gradient_weights)?;
+
+        let dimensions = self.dimensions as usize;
+        let value_targets = EvaluationTargets::Points(value_targets);
+        let gradient_targets = EvaluationTargets::Points(gradient_targets);
+
+        self._set_leaf_target_indices(gradient_targets)?;
+        self.check_kernel_supports_gradients(gradient_targets, true)?;
+        let gradient_leaves = std::mem::take(&mut self.tree_lists.leaf_target_indices);
+        self._set_leaf_target_indices(value_targets)?;
+
+        let cells_with_targets: HashSet<u64> = gradient_leaves
+            .par_iter()
+            .chain(self.tree_lists.leaf_target_indices.par_iter())
+            .flat_map(|(&leaf, _)| morton::get_ancestors(leaf, &self.dimensions))
+            .collect();
+
+        self.reset_local_coefficients();
+        self.downward_pass(&cells_with_targets);
+
+        let target_values = Mat::<f64>::zeros(value_targets.point_count(), self.nrhs);
+        let gradients = Mat::<f64>::zeros(gradient_targets.point_count(), self.nrhs * dimensions);
+
+        self.leaf_pass(
+            weights,
+            gradient_weights,
+            value_targets,
+            false,
+            Some(target_values.as_ref()),
+            None,
+        );
+
+        self.tree_lists.leaf_target_indices = gradient_leaves;
+        self.leaf_pass(
+            weights,
+            gradient_weights,
+            gradient_targets,
+            true,
+            None,
+            Some(gradients.as_ref()),
+        );
+
+        Ok((target_values, gradients))
     }
 
     /// Performs a downward pass of the tree to set the local coefficients and
@@ -618,14 +758,20 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
     /// # Arguments
     /// * `weights`: Matrix of shape (N, K), where N is the number of source points and K is the number of right-hand sides
     ///              to evaluate, containing source point weights (values)
+    /// * `gradient_weights`: Optional matrix of shape (N, K x D) of the source point gradient weights.
+    ///              Must match the gradient weights passed to [`FmmTree::set_weights`].
     /// * `target points`: Matrix of shape (N, D), where N is the number of target points and D is the dimensionality.
     pub fn evaluate(
         &mut self,
         weights: MatRef<f64>,
+        gradient_weights: Option<MatRef<f64>>,
         target_points: MatRef<f64>,
     ) -> Result<Mat<f64>, FmmError> {
-        let (target_values, _) =
-            self._eval::<false>(weights, EvaluationTargets::Points(target_points))?;
+        let (target_values, _) = self._eval::<false>(
+            weights,
+            gradient_weights,
+            EvaluationTargets::Points(target_points),
+        )?;
         Ok(target_values)
     }
 
@@ -637,6 +783,8 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
     /// * `weights`: Matrix of shape (N, K), where N is the number of source points and K is the number of right-hand sides
     ///              to evaluate, containing source point weights (values)
     /// * `target points`: Matrix of shape (N, D), where N is the number of target points and D is the dimensionality.
+    /// * `gradient_weights`: Optional matrix of shape (N, K x D) of the source point gradient weights.
+    ///              Must match the gradient weights passed to [`FmmTree::set_weights`].
     ///
     /// # Returns
     /// * `target_values` : Matrix of shape (M, K), where M is the number of target points and K is the number of right-hand sides evaluated.
@@ -646,10 +794,14 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
     pub fn evaluate_with_gradients(
         &mut self,
         weights: MatRef<f64>,
+        gradient_weights: Option<MatRef<f64>>,
         target_points: MatRef<f64>,
     ) -> Result<(Mat<f64>, Mat<f64>), FmmError> {
-        let (target_values, gradients) =
-            self._eval::<true>(weights, EvaluationTargets::Points(target_points))?;
+        let (target_values, gradients) = self._eval::<true>(
+            weights,
+            gradient_weights,
+            EvaluationTargets::Points(target_points),
+        )?;
         Ok((target_values, gradients.unwrap()))
     }
 
@@ -668,6 +820,8 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
     /// * `weights`: Matrix of shape (N, K), where N is the number of source points and K is the number of right-hand sides
     ///              to evaluate, containing source point weights (values). Must match the weights used to set the multipole coefficients.
     /// * `grid`: Regular target grid with the same dimensionality as the tree.
+    /// * `gradient_weights`: Optional matrix of shape (N, K x D) of the source point gradient weights.
+    ///              Must match the gradient weights passed to [`FmmTree::set_weights`].
     ///
     /// # Returns
     /// * `target_values` : Matrix of shape (M, K), where M is the number of grid targets and K is the number of right-hand sides evaluated.
@@ -682,9 +836,11 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
     pub fn evaluate_grid(
         &mut self,
         weights: MatRef<f64>,
+        gradient_weights: Option<MatRef<f64>>,
         grid: &TargetGrid,
     ) -> Result<Mat<f64>, FmmError> {
-        let (values, gradients) = self._eval::<false>(weights, EvaluationTargets::Grid(grid))?;
+        let (values, gradients) =
+            self._eval::<false>(weights, gradient_weights, EvaluationTargets::Grid(grid))?;
         let _ = gradients;
         Ok(values)
     }
@@ -699,6 +855,8 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
     /// * `weights`: Matrix of shape (N, K), where N is the number of source points and K is the number of right-hand sides
     ///              to evaluate, containing source point weights (values). Must match the weights used to set the multipole coefficients.
     /// * `grid`: Regular target grid with the same dimensionality as the tree.
+    /// * `gradient_weights`: Optional matrix of shape (N, K x D) of the source point gradient weights.
+    ///              Must match the gradient weights passed to [`FmmTree::set_weights`].
     ///
     /// # Returns
     /// * `target_values` : Matrix of shape (M, K), where M is the number of grid targets and K is the number of right-hand sides evaluated.
@@ -717,9 +875,11 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
     pub fn evaluate_grid_with_gradients(
         &mut self,
         weights: MatRef<f64>,
+        gradient_weights: Option<MatRef<f64>>,
         grid: &TargetGrid,
     ) -> Result<(Mat<f64>, Mat<f64>), FmmError> {
-        let (values, gradients) = self._eval::<true>(weights, EvaluationTargets::Grid(grid))?;
+        let (values, gradients) =
+            self._eval::<true>(weights, gradient_weights, EvaluationTargets::Grid(grid))?;
         Ok((values, gradients.unwrap()))
     }
 
@@ -734,6 +894,8 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
     /// * `weights`: Matrix of shape (N, K), where N is the number of source points and K is the number of right-hand sides
     ///              to evaluate, containing source point weights (values). Must match the weights used to set the multipole coefficients.
     /// * `grid`: Regular target grid with the same dimensionality as the tree.
+    /// * `gradient_weights`: Optional matrix of shape (N, K x D) of the source point gradient weights.
+    ///              Must match the gradient weights passed to [`FmmTree::set_weights`].
     ///
     /// # Returns
     /// * `target_values` : Matrix of shape (M, K), where M is the number of grid targets and K is the number of right-hand sides evaluated.
@@ -748,10 +910,11 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
     pub fn evaluate_grid_leaves(
         &mut self,
         weights: MatRef<f64>,
+        gradient_weights: Option<MatRef<f64>>,
         grid: &TargetGrid,
     ) -> Result<Mat<f64>, FmmError> {
         let (values, gradients) =
-            self._eval_leaves::<false>(weights, EvaluationTargets::Grid(grid))?;
+            self._eval_leaves::<false>(weights, gradient_weights, EvaluationTargets::Grid(grid))?;
         let _ = gradients;
         Ok(values)
     }
@@ -767,6 +930,8 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
     /// * `weights`: Matrix of shape (N, K), where N is the number of source points and K is the number of right-hand sides
     ///              to evaluate, containing source point weights (values). Must match the weights used to set the multipole coefficients.
     /// * `grid`: Regular target grid with the same dimensionality as the tree.
+    /// * `gradient_weights`: Optional matrix of shape (N, K x D) of the source point gradient weights.
+    ///              Must match the gradient weights passed to [`FmmTree::set_weights`].
     ///
     /// # Returns
     /// * `target_values` : Matrix of shape (M, K), where M is the number of grid targets and K is the number of right-hand sides evaluated.
@@ -785,10 +950,11 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
     pub fn evaluate_grid_leaves_with_gradients(
         &mut self,
         weights: MatRef<f64>,
+        gradient_weights: Option<MatRef<f64>>,
         grid: &TargetGrid,
     ) -> Result<(Mat<f64>, Mat<f64>), FmmError> {
         let (values, gradients) =
-            self._eval_leaves::<true>(weights, EvaluationTargets::Grid(grid))?;
+            self._eval_leaves::<true>(weights, gradient_weights, EvaluationTargets::Grid(grid))?;
         Ok((values, gradients.unwrap()))
     }
 
@@ -867,8 +1033,11 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
     fn _eval<const WITH_GRADS: bool>(
         &mut self,
         weights: MatRef<f64>,
+        gradient_weights: Option<MatRef<f64>>,
         target_points: EvaluationTargets<'_>,
     ) -> Result<(Mat<f64>, Option<Mat<f64>>), FmmError> {
+        self.check_gradient_weights(weights, gradient_weights)?;
+
         let ntarget_points = target_points.point_count();
         let dimensions = self.dimensions as usize;
 
@@ -895,9 +1064,10 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
 
         self.leaf_pass(
             weights,
+            gradient_weights,
             target_points,
             WITH_GRADS,
-            target_values.as_ref(),
+            Some(target_values.as_ref()),
             gradients.as_ref().map(|matrix| matrix.as_ref()),
         );
 
@@ -922,16 +1092,22 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
     /// * `weights`: Matrix of shape (N, K), where N is the number of source points and K is the number of right-hand sides
     ///              to evaluate, containing source point weights (values)
     /// * `target_points`: Matrix of shape (N, D), where N is the number of target points and D is the dimensionality.
+    /// * `gradient_weights`: Optional matrix of shape (N, K x D) of the source point gradient weights.
+    ///              Must match the gradient weights passed to [`FmmTree::set_weights`].
     ///
     /// # Returns
     /// * `target_values` : Matrix of shape (M, K), where M is the number of target points and K is the number of right-hand sides evaluated.
     pub fn evaluate_leaves(
         &mut self,
         weights: MatRef<f64>,
+        gradient_weights: Option<MatRef<f64>>,
         target_points: MatRef<f64>,
     ) -> Result<Mat<f64>, FmmError> {
-        let (target_values, _) =
-            self._eval_leaves::<false>(weights, EvaluationTargets::Points(target_points))?;
+        let (target_values, _) = self._eval_leaves::<false>(
+            weights,
+            gradient_weights,
+            EvaluationTargets::Points(target_points),
+        )?;
         Ok(target_values)
     }
 
@@ -943,6 +1119,8 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
     /// * `weights`: Matrix of shape (N, K), where N is the number of source points and K is the number of right-hand sides
     ///              to evaluate, containing source point weights (values)
     /// * `target_points`: Matrix of shape (N, D), where N is the number of target points and D is the dimensionality.
+    /// * `gradient_weights`: Optional matrix of shape (N, K x D) of the source point gradient weights.
+    ///              Must match the gradient weights passed to [`FmmTree::set_weights`].
     ///
     /// # Returns
     /// * `target_values` : Matrix of shape (M, K), where M is the number of target points and K is the number of right-hand sides evaluated.
@@ -952,10 +1130,14 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
     pub fn evaluate_leaves_with_gradients(
         &mut self,
         weights: MatRef<f64>,
+        gradient_weights: Option<MatRef<f64>>,
         target_points: MatRef<f64>,
     ) -> Result<(Mat<f64>, Mat<f64>), FmmError> {
-        let (target_values, gradients) =
-            self._eval_leaves::<true>(weights, EvaluationTargets::Points(target_points))?;
+        let (target_values, gradients) = self._eval_leaves::<true>(
+            weights,
+            gradient_weights,
+            EvaluationTargets::Points(target_points),
+        )?;
         Ok((target_values, gradients.unwrap()))
     }
 
@@ -963,8 +1145,11 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
     fn _eval_leaves<const WITH_GRADS: bool>(
         &mut self,
         weights: MatRef<f64>,
+        gradient_weights: Option<MatRef<f64>>,
         target_points: EvaluationTargets<'_>,
     ) -> Result<(Mat<f64>, Option<Mat<f64>>), FmmError> {
+        self.check_gradient_weights(weights, gradient_weights)?;
+
         let ntarget_points = target_points.point_count();
         let dimensions = self.dimensions as usize;
 
@@ -981,9 +1166,10 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
 
         self.leaf_pass(
             weights,
+            gradient_weights,
             target_points,
             WITH_GRADS,
-            target_values.as_ref(),
+            Some(target_values.as_ref()),
             gradients.as_ref().map(|matrix| matrix.as_ref()),
         );
 
@@ -1064,14 +1250,19 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
     /// * `M2M`: Recursively translates and aggregates child multipole
     ///   expansions to their parent cells, level by level, moving up the tree.
     ///
-    fn upward_pass(&mut self, source_values: &MatRef<f64>) {
+    fn upward_pass(&mut self, source_values: &MatRef<f64>, gradient_weights: Option<MatRef<f64>>) {
         let multipole_coefficients_ref = &self.multipole_coefficients;
 
         self.tree_lists
             .leaf_source_indices
             .par_iter()
             .for_each(|(key, _)| {
-                self.particle_to_multipole(*key, &multipole_coefficients_ref, &source_values);
+                self.particle_to_multipole(
+                    *key,
+                    &multipole_coefficients_ref,
+                    &source_values,
+                    gradient_weights,
+                );
             });
 
         for level in (1..self.depth).into_iter().rev() {
@@ -1099,34 +1290,80 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
         key: u64,
         multipole_coefficients_ref: &Mat<f64>,
         source_values: &MatRef<f64>,
+        gradient_weights: Option<MatRef<f64>>,
     ) {
         let (center, length) =
             morton::get_center_length(key, &self.center, self.radius, &self.dimensions);
 
         if let Some(cell_source_indices) = self.tree_lists.leaf_source_indices.get(&key) {
-            let mut cell_point_locations =
-                utils::select_mat_rows(self.source_points.as_mat_ref(), &cell_source_indices);
+            let dims = self.dimensions as usize;
+            let num_nodes = self.precompute_operators.num_nodes_nd;
 
-            let cell_source_values = Mat::<f64>::from_fn(
-                cell_source_indices.len(),
-                source_values.shape().1,
-                |i, j| *source_values.get(cell_source_indices[i], j),
-            );
+            // The transfer matrices have a row for each point, so the points of the leaf
+            // are taken in chunks that bound their size.
+            let channels = if gradient_weights.is_some() {
+                1 + dims
+            } else {
+                1
+            };
+            let chunk_size = (P2M_TRANSFER_ELEMENTS / (num_nodes * channels)).max(1);
 
-            let cell_multipole_transfer = chebyshev::get_approximation_coefficients(
-                self.interpolation_order,
-                &mut cell_point_locations,
-                &center,
-                &length,
-                &self.precompute_operators.polynomial_nodes,
-                &(self.dimensions as usize),
-                false,
-            );
+            let mut coefficients = Mat::<f64>::zeros(num_nodes, self.nrhs);
+
+            for chunk_source_indices in cell_source_indices.chunks(chunk_size) {
+                let chunk_source_indices = chunk_source_indices.to_vec();
+
+                let mut chunk_point_locations =
+                    utils::select_mat_rows(self.source_points.as_mat_ref(), &chunk_source_indices);
+
+                let chunk_source_values = Mat::<f64>::from_fn(
+                    chunk_source_indices.len(),
+                    source_values.shape().1,
+                    |i, j| *source_values.get(chunk_source_indices[i], j),
+                );
+
+                let chunk_multipole_transfer = chebyshev::get_approximation_coefficients(
+                    self.interpolation_order,
+                    &mut chunk_point_locations,
+                    &center,
+                    &length,
+                    &self.precompute_operators.polynomial_nodes,
+                    &dims,
+                    gradient_weights.is_some(),
+                );
+
+                for j in 0..self.nrhs {
+                    let mut chunk_coefficients = (chunk_source_values.col(j).transpose()
+                        * &chunk_multipole_transfer.values)
+                        .transpose()
+                        .to_owned();
+
+                    // A gradient weight multiplies the derivative of the kernel with
+                    // respect to the source, which the derivative of the source's
+                    // interpolation weights approximates.
+                    if let Some(gradient_weights) = gradient_weights {
+                        let gradients = chunk_multipole_transfer
+                            .gradients
+                            .as_ref()
+                            .expect("gradient weights require gradient coefficients");
+                        for d in 0..dims {
+                            let chunk_gradient_weights =
+                                Mat::<f64>::from_fn(chunk_source_indices.len(), 1, |i, _| {
+                                    gradient_weights[(chunk_source_indices[i], j * dims + d)]
+                                });
+                            chunk_coefficients +=
+                                gradients.subcols(d * num_nodes, num_nodes).transpose()
+                                    * chunk_gradient_weights.col(0);
+                        }
+                    }
+
+                    for idx in 0..num_nodes {
+                        coefficients[(idx, j)] += chunk_coefficients[idx];
+                    }
+                }
+            }
 
             for j in 0..self.nrhs {
-                let coefficients =
-                    cell_source_values.col(j).transpose() * &cell_multipole_transfer.values;
-
                 let column_index = self.tree_lists.source_key_to_index_map.get(&key).unwrap()
                     + j * self.tree_lists.source_key_to_index_map.len();
 
@@ -1134,11 +1371,9 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
                     let cell_ptr =
                         multipole_coefficients_ref.col(column_index).as_ptr() as *mut f64;
 
-                    (0..self.precompute_operators.num_nodes_nd)
-                        .into_iter()
-                        .for_each(|idx| {
-                            *cell_ptr.add(idx) += coefficients[idx];
-                        });
+                    (0..num_nodes).into_iter().for_each(|idx| {
+                        *cell_ptr.add(idx) += coefficients[(idx, j)];
+                    });
                 }
             }
         }
@@ -1555,48 +1790,56 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
         }
     }
 
-    /// Parallel loop through all leaf cells to evaluate targets.
+    /// Parallel loop through all leaf cells to evaluate targets. Values and gradients
+    /// are each written only where their storage is given.
     fn leaf_pass(
         &self,
         source_values: MatRef<f64>,
+        gradient_weights: Option<MatRef<f64>>,
         target_points: EvaluationTargets,
         evaluate_gradients: bool,
-        target_values_ref: MatRef<f64>,
+        target_values_ref: Option<MatRef<f64>>,
         target_gradients_ref: Option<MatRef<f64>>,
     ) {
         match (evaluate_gradients, self.dimensions) {
             (false, Dimensions::One) => self.leaf_pass_mode::<false, 1>(
                 source_values,
+                gradient_weights,
                 target_points,
                 target_values_ref,
                 target_gradients_ref,
             ),
             (false, Dimensions::Two) => self.leaf_pass_mode::<false, 2>(
                 source_values,
+                gradient_weights,
                 target_points,
                 target_values_ref,
                 target_gradients_ref,
             ),
             (false, Dimensions::Three) => self.leaf_pass_mode::<false, 3>(
                 source_values,
+                gradient_weights,
                 target_points,
                 target_values_ref,
                 target_gradients_ref,
             ),
             (true, Dimensions::One) => self.leaf_pass_mode::<true, 1>(
                 source_values,
+                gradient_weights,
                 target_points,
                 target_values_ref,
                 target_gradients_ref,
             ),
             (true, Dimensions::Two) => self.leaf_pass_mode::<true, 2>(
                 source_values,
+                gradient_weights,
                 target_points,
                 target_values_ref,
                 target_gradients_ref,
             ),
             (true, Dimensions::Three) => self.leaf_pass_mode::<true, 3>(
                 source_values,
+                gradient_weights,
                 target_points,
                 target_values_ref,
                 target_gradients_ref,
@@ -1607,8 +1850,9 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
     fn leaf_pass_mode<const WITH_GRADS: bool, const D: usize>(
         &self,
         source_values: MatRef<f64>,
+        gradient_weights: Option<MatRef<f64>>,
         target_points: EvaluationTargets,
-        target_values_ref: MatRef<f64>,
+        target_values_ref: Option<MatRef<f64>>,
         target_gradients_ref: Option<MatRef<f64>>,
     ) {
         let chunk_size = self.eval_chunk_size.max(1);
@@ -1634,6 +1878,7 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
                         target_values_ref,
                         target_gradients_ref,
                         source_values,
+                        gradient_weights,
                     );
                 }
 
@@ -1646,6 +1891,7 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
                             target_values_ref,
                             target_gradients_ref,
                             source_values,
+                            gradient_weights,
                         );
                     }
                 }
@@ -1662,15 +1908,17 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
 
     /// Direct interaction between the particles of a leaf cell and those of the leaf cells
     /// of a list: the kernel for a u_list, or with `CORRECTION` the correction of a
-    /// piecewise kernel for an s_list.
+    /// piecewise kernel for an s_list. With `gradient_weights` the sources also carry
+    /// those, see [`FmmTree::set_weights`].
     fn particle_to_particle<const WITH_GRADS: bool, const D: usize, const CORRECTION: bool>(
         &self,
         u_list: &[u64],
         target_points: EvaluationTargets,
         cell_target_indices: &[usize],
-        target_values_ref: MatRef<f64>,
+        target_values_ref: Option<MatRef<f64>>,
         target_gradients_ref: Option<MatRef<f64>>,
         source_values: MatRef<f64>,
+        gradient_weights: Option<MatRef<f64>>,
     ) {
         const B: usize = 4;
         let channels = if WITH_GRADS { D + 1 } else { 1 };
@@ -1695,6 +1943,7 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
         let mut sums = vec![0.0; targets.len() * stride];
         let mut sources: Vec<[f64; D]> = Vec::new();
         let mut weights: Vec<f64> = Vec::new();
+        let mut cell_gradient_weights: Vec<f64> = Vec::new();
         for u_cell in u_list {
             let Some(source_indices) = self.tree_lists.leaf_source_indices.get(u_cell) else {
                 continue;
@@ -1711,12 +1960,81 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
             for &index in source_indices {
                 weights.extend((0..nrhs).map(|rhs| source_values[(index, rhs)]));
             }
+            if let Some(gradient_weights) = gradient_weights {
+                cell_gradient_weights.clear();
+                for &index in source_indices {
+                    cell_gradient_weights
+                        .extend((0..nrhs * D).map(|column| gradient_weights[(index, column)]));
+                }
+            }
             for ((indices, targets), sums) in cell_target_indices
                 .chunks(B)
                 .zip(&targets)
                 .zip(sums.chunks_exact_mut(stride))
             {
-                for (source, weights) in sources.iter().zip(weights.chunks_exact(nrhs)) {
+                for (s, (source, weights)) in
+                    sources.iter().zip(weights.chunks_exact(nrhs)).enumerate()
+                {
+                    // A source without a gradient weight, such as a value point among
+                    // gradient points, takes the cheaper path below that needs one
+                    // derivative less.
+                    if gradient_weights.is_some()
+                        && cell_gradient_weights[s * nrhs * D..(s + 1) * nrhs * D]
+                            .iter()
+                            .any(|&gradient_weight| gradient_weight != 0.0)
+                    {
+                        // The gradient weight term needs one more derivative of the kernel
+                        // than the weight term: its gradient for values, its Hessian for
+                        // gradients.
+                        let source_gradient_weights =
+                            &cell_gradient_weights[s * nrhs * D..(s + 1) * nrhs * D];
+                        for t in 0..indices.len() {
+                            let mut gradient = [0.0; D];
+                            let mut hessian = [0.0; 9];
+                            let (target, source) = (
+                                faer::RowRef::from_slice(&targets[t]),
+                                faer::RowRef::from_slice(source),
+                            );
+                            // Piecewise kernels are refused gradient weights, so there
+                            // is no correction to evaluate here.
+                            let value = if WITH_GRADS {
+                                self.kernel.evaluate_value_gradient_hessian(
+                                    target,
+                                    source,
+                                    &mut gradient,
+                                    &mut hessian[..D * D],
+                                )
+                            } else {
+                                self.kernel
+                                    .evaluate_value_gradient(target, source, &mut gradient)
+                            }
+                            .expect("Kernel Hessian support was pre-checked");
+                            for (rhs, sums) in sums.chunks_exact_mut(channels * B).enumerate() {
+                                let w = weights[rhs];
+                                let gradient_weight =
+                                    &source_gradient_weights[rhs * D..(rhs + 1) * D];
+                                let mut dot = 0.0;
+                                for d in 0..D {
+                                    dot += gradient[d] * gradient_weight[d];
+                                }
+                                sums[t] += value * w - dot;
+                                if WITH_GRADS {
+                                    for a in 0..D {
+                                        let mut hessian_dot = 0.0;
+                                        for b in 0..D {
+                                            hessian_dot += hessian[a * D + b] * gradient_weight[b];
+                                        }
+                                        sums[(a + 1) * B + t] += gradient[a] * w - hessian_dot;
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    // A source with neither a gradient weight nor a weight contributes nothing.
+                    if gradient_weights.is_some() && weights.iter().all(|&weight| weight == 0.0) {
+                        continue;
+                    }
                     let mut values = [0.0; B];
                     let mut gradients = [[0.0; B]; D];
                     let mut evaluate_target = |t: usize| {
@@ -1774,6 +2092,10 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
             for rhs in 0..nrhs {
                 for channel in 0..channels {
                     let column = if channel == 0 {
+                        // Values are skipped when only gradients are wanted.
+                        let Some(target_values_ref) = target_values_ref else {
+                            continue;
+                        };
                         target_values_ref.col(rhs)
                     } else {
                         target_gradients_ref
@@ -1799,7 +2121,7 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
         leaf: &u64,
         chunk_target_indices: &[usize],
         target_points: EvaluationTargets,
-        target_values_ref: MatRef<f64>,
+        target_values_ref: Option<MatRef<f64>>,
         target_gradients_ref: Option<MatRef<f64>>,
     ) {
         let dims = self.dimensions as usize;
@@ -1839,15 +2161,19 @@ impl<K: KernelFunction + Send + Sync> FmmTree<K> {
             let cell_column_index = self.tree_lists.key_to_index_map.get(leaf).unwrap()
                 + j * self.tree_lists.tree.len();
             let local_coefficients = self.local_coefficients.col(cell_column_index);
-            let local_target_values = &cell_local_transfer.values * &local_coefficients;
 
-            unsafe {
-                let value_ptr = target_values_ref.col(j).as_ptr() as *mut f64;
-                chunk_target_indices.iter().enumerate().for_each(
-                    |(coeff_idx, target_idx)| {
-                        *value_ptr.add(*target_idx) += local_target_values[coeff_idx];
-                    },
-                );
+            if let Some(target_values_ref) = target_values_ref {
+                let local_target_values = &cell_local_transfer.values * &local_coefficients;
+
+                unsafe {
+                    let value_ptr = target_values_ref.col(j).as_ptr() as *mut f64;
+                    chunk_target_indices
+                        .iter()
+                        .enumerate()
+                        .for_each(|(coeff_idx, target_idx)| {
+                            *value_ptr.add(*target_idx) += local_target_values[coeff_idx];
+                        });
+                }
             }
 
             if WITH_GRADS {
@@ -1909,23 +2235,16 @@ mod tests {
         // Explicit 1D extents: [xmin, xmax].
         let extents = Some(vec![0.0_f64, 1.0_f64]);
 
-        let mut tree = FmmTree::new(
-            source_points,
-            accuracy,
-            kernel,
-            sparse_tree,
-            extents,
-            None,
-        );
+        let mut tree = FmmTree::new(source_points, accuracy, kernel, sparse_tree, extents, None);
 
         // Single RHS weight.
         let weights = mat![[1.0]];
-        tree.set_weights(weights.as_ref());
+        tree.set_weights(weights.as_ref(), None).unwrap();
 
         // Two targets: one inside extents, one clearly outside.
         let target_points = mat![[0.5], [10.0]];
 
-        let result = tree.evaluate(weights.as_ref(), target_points.as_ref());
+        let result = tree.evaluate(weights.as_ref(), None, target_points.as_ref());
 
         match result {
             Err(FmmError::PointOutsideTree { point_index }) => {
@@ -1962,8 +2281,8 @@ mod tests {
                     None,
                     Some(params),
                 );
-                tree.set_weights(weights.as_ref());
-                tree.evaluate(weights.as_ref(), target_points.as_ref())
+                tree.set_weights(weights.as_ref(), None).unwrap();
+                tree.evaluate(weights.as_ref(), None, target_points.as_ref())
                     .unwrap()
             };
 

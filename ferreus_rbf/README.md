@@ -36,7 +36,7 @@ Add the crate to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-ferreus_rbf = "0.3"
+ferreus_rbf = "0.4"
 ```
 
 Then construct an `RBFInterpolator` with your source points, values and

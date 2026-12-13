@@ -17,12 +17,17 @@
 //!    that edge.
 //! 2. Each calculation plane contains two neighbouring triangles:
 //!       `o-a-b` and `o-a-c`.
-//! 3. Use Equation (1) to estimate `theta_b` and `theta_c`.
-//! 4. Use Equation (2) to compute the raw curvature angle:
-//!       `alpha = |theta_b| + |theta_c|`.
+//! 3. Use Equation (1) to estimate `theta_b` and `theta_c`. Both angles are measured from
+//!    `oa`, as drawn in Figure 9(a), so each lies between 0 and pi.
+//! 4. Use Equation (2) to compute the angle between the two surface traces:
+//!       `alpha = theta_b + theta_c`.
+//!    This is pi for a flat surface, whatever its orientation to `oa`.
 //! 5. Estimate the local surface normal by adding the per-plane normal
-//!    projections plus a unit vector along `oa`.
-//! 6. Use Equation (3) to adjust `alpha` to `beta` for the plane orientation.
+//!    projections plus a unit vector along `oa`. The two triangles of a plane
+//!    each give an estimate of the same projection, so they are averaged.
+//! 6. Use Equation (3) to adjust `alpha` to `beta` for the plane orientation, where
+//!    `gamma` is the angle between the surface normal and the normal of the
+//!    calculation plane.
 //! 7. Use Equation (4) to weight each surface intersection when forming the
 //!    clustered vertex position.
 
@@ -37,14 +42,17 @@ use super::{
 
 const EPS: f64 = 1.0e-12;
 
-/// Large finite replacement for `1 / tan(theta)` when `theta` is numerically zero.
-const MAX_COT_THETA: f64 = 1.0e12;
+/// Total cluster weight below which every intersection is treated as flat.
+const MIN_TOTAL_WEIGHT: f64 = 1.0e-9;
 
 /// Large finite replacement for the Equation (4) weight when `tan(beta / 2)`
 /// is numerically zero.
 const MAX_CURVATURE_WEIGHT: f64 = 1.0e12;
 
 /// Estimates the Equation (4) curvature weight for one intersected lattice edge.
+///
+/// The weight is zero where the surface is flat and grows with curvature. Returns `None` if the
+/// local stencil is incomplete or degenerate.
 fn curvature_weight_for_edge(
     owner: [i64; 3],
     other: [i64; 3],
@@ -131,41 +139,28 @@ fn curvature_weight_for_edge(
             let ratio = ((do_ - db) * oa_len) / denominator;
             let divisor = ratio - phi.cos();
 
-            let theta = if divisor.abs() <= EPS {
-                if divisor.is_sign_negative() {
-                    -std::f64::consts::FRAC_PI_2
-                } else {
-                    std::f64::consts::FRAC_PI_2
-                }
-            } else {
-                (phi.sin() / divisor).atan()
-            };
-
-            let tan_theta = theta.tan();
-
-            let cot_theta = if tan_theta.abs() <= EPS {
-                MAX_COT_THETA.copysign(theta)
-            } else {
-                1.0 / tan_theta
-            };
+            // The angle is measured from `oa`, so it lies between 0 and pi.
+            let theta = phi.sin().atan2(divisor);
+            let cot_theta = divisor / phi.sin();
 
             triangle_perp_dirs[side] = ob_perp_dir;
             triangle_thetas[side] = theta;
             triangle_cot_thetas[side] = cot_theta;
         }
 
-        // Equation (2).
-        let alpha = triangle_thetas[0].abs() + triangle_thetas[1].abs();
+        // Equation (2). Both angles are positive, and a flat surface gives pi.
+        let alpha = triangle_thetas[0] + triangle_thetas[1];
 
         let plane_axis_dir = triangle_perp_dirs[0]
             .sub(triangle_perp_dirs[1])
             .unit()
             .unwrap_or(triangle_perp_dirs[0]);
 
-        // Vector addition of the two projected normal contributions.
+        // The two triangles each estimate the normal projection in this plane, so average them.
         let normal_projection = triangle_perp_dirs[0]
             .scale(triangle_cot_thetas[0])
-            .add(triangle_perp_dirs[1].scale(triangle_cot_thetas[1]));
+            .add(triangle_perp_dirs[1].scale(triangle_cot_thetas[1]))
+            .scale(0.5);
 
         plane_alphas[plane_count] = alpha;
         plane_axis_dirs[plane_count] = plane_axis_dir;
@@ -184,11 +179,14 @@ fn curvature_weight_for_edge(
         let alpha = plane_alphas[plane_index];
         let plane_axis_dir = plane_axis_dirs[plane_index].unit()?;
 
-        let sin_gamma = n_est.dot(plane_axis_dir).abs().clamp(0.0, 1.0);
-        let gamma = sin_gamma.asin();
-
-        let cos_gamma = gamma.cos();
-        let one_minus_cos_gamma_squared = 1.0 - cos_gamma * cos_gamma;
+        // Gamma is the angle between the surface normal and the normal of the calculation plane,
+        // so `1 - cos^2(gamma)` is the squared length of the part of the surface normal that lies
+        // in the calculation plane, which is spanned by `oa` and the in-plane axis.
+        let normal_along_axis = n_est.dot(plane_axis_dir);
+        let normal_along_oa = n_est.dot(oa_hat);
+        let one_minus_cos_gamma_squared = (normal_along_axis * normal_along_axis
+            + normal_along_oa * normal_along_oa)
+            .clamp(0.0, 1.0);
 
         let half_alpha = 0.5 * alpha;
         let sin_half_alpha = half_alpha.sin().abs();
@@ -221,8 +219,9 @@ fn curvature_weight_for_edge(
         min_abs_tan_half_beta = min_abs_tan_half_beta.min(abs_tan_half_beta);
     }
 
+    // Every plane is flat, so this intersection carries no curvature weight.
     if !min_abs_tan_half_beta.is_finite() {
-        return None;
+        return Some(0.0);
     }
 
     // Equation (4).
@@ -236,9 +235,8 @@ fn curvature_weight_for_edge(
 /// Returns a curvature-weighted representative point for a cluster of edge intersections.
 ///
 /// Each edge intersection contributes its world-space position weighted by the
-/// Section 3.4 curvature estimate for that lattice edge. If the local stencil is
-/// incomplete, degenerate, or numerically unsuitable, that edge falls back to
-/// unit weight.
+/// Section 3.4 curvature estimate for that lattice edge. Returns `None`, so the caller
+/// uses the plain average, if any edge has no estimate or if the whole cluster is flat.
 pub fn curvature_weighted_cluster_point(
     edge_endpoints: &[([i64; 3], [i64; 3])],
     evaluated: &HashMap<[i64; 3], f64>,
@@ -256,13 +254,14 @@ pub fn curvature_weighted_cluster_point(
             continue;
         };
 
-        let w = curvature_weight_for_edge(owner, other, edge_id, evaluated, lattice).unwrap_or(1.0);
+        // Weights are relative, so there is no sensible weight for an edge without an estimate.
+        let w = curvature_weight_for_edge(owner, other, edge_id, evaluated, lattice)?;
 
         weighted_sum = weighted_sum.add([p[0], p[1], p[2]].scale(w));
         total_w += w;
     }
 
-    if total_w <= EPS {
+    if total_w <= MIN_TOTAL_WEIGHT {
         return None;
     }
 

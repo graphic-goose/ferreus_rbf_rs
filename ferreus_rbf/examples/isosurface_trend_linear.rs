@@ -131,12 +131,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let isovalue = 0.0;
 
     // Generate an isosurface
-    let mesh = rbfi.build_isosurface(
-        &source_point_extents,
-        resolution,
-        isovalue,
-        BoundaryClosure::None,
-    );
+    let mesh = rbfi
+        .isosurface_builder(&source_point_extents, resolution)
+        .boundary_closure(BoundaryClosure::None)
+        .build(isovalue);
 
     //Save the isosurface out to an obj file
     let name = format!("albatite_isosurface_global_trend_{}m", fmt_num(resolution));

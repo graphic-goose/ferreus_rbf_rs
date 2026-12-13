@@ -122,8 +122,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// Functions related to isosurfacing algorithms
 pub mod isosurfacing {
     pub use ferreus_rmt::{
-        BoundaryClosure, ClusterMethod, Mesh, build_isosurface, build_isosurfaces,
-        get_evaluation_extents,
+        BoundaryClosure, ClusterMethod, IsosurfaceBuilder, Mesh, get_evaluation_extents,
     };
 }
 
@@ -134,6 +133,8 @@ pub use {
     },
     ferreus_bbfmm::TargetGrid,
     global_trend::GlobalTrend,
-    rbf::{Coefficients, ModelIOError, RBFInterpolator, RBFInterpolatorBuilder},
+    rbf::{
+        Coefficients, ModelIOError, RBFInterpolator, RBFInterpolatorBuilder, RBFIsosurfaceBuilder,
+    },
     rbf_test_functions::RBFTestFunctions,
 };

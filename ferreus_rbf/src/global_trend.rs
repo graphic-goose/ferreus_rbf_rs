@@ -290,4 +290,19 @@ impl GlobalTrendTransform {
     pub fn linear_part(&self, dims: usize) -> Mat<f64> {
         self.affine_transform.submatrix(0, 0, dims, dims).to_owned()
     }
+
+    /// Returns the inverse of [`Self::linear_part`]. Its row `a` is the direction, in the
+    /// original coordinates, of axis `a` of the transformed coordinates.
+    pub fn inverse_linear_part(&self, dims: usize) -> Mat<f64> {
+        self.inverse_transform
+            .submatrix(0, 0, dims, dims)
+            .to_owned()
+    }
+
+    /// Returns the gradients in the transformed coordinates of fields whose gradients in
+    /// the original coordinates are the rows of `gradients`.
+    pub fn transform_gradients(&self, gradients: MatRef<f64>) -> Mat<f64> {
+        // x' = x * B + b  =>  ∇_{x'} f = ∇_x f * B^-T (row-vector gradients).
+        gradients * self.inverse_linear_part(gradients.ncols()).transpose()
+    }
 }

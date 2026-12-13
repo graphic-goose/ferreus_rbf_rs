@@ -1,6 +1,6 @@
 [package]
 name = "py_ferreus_rbf"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 authors = ["Daniel Owen <daniel.owen@live.com.au>"]
 description = "Python bindings for the ferreus_rbf crate"
@@ -14,8 +14,8 @@ rust-version = "1.97.1"
 crate-type = ["cdylib"]
 
 [dependencies]
-ferreus_rbf = {path = "../ferreus_rbf", version = "0.3.0", default-features = false}
-ferreus_rbf_utils = {path = "../ferreus_rbf_utils", version = "0.3.0"}
+ferreus_rbf = {path = "../ferreus_rbf", version = "0.4.0", default-features = false}
+ferreus_rbf_utils = {path = "../ferreus_rbf_utils", version = "0.4.0"}
 faer.workspace = true
 pyo3 = { version = "0.26.0", features = ["extension-module", "abi3-py38"] }
 numpy = "0.26.0"

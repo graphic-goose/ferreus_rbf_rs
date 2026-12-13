@@ -15,7 +15,7 @@ use ferreus_rbf::{
     interpolant_config::{
         FittingAccuracy, FittingAccuracyType, InterpolantSettings, RBFKernelType,
     },
-    isosurfacing::{BoundaryClosure, ClusterMethod, build_isosurface},
+    isosurfacing::{BoundaryClosure, ClusterMethod, IsosurfaceBuilder},
     progress::{ProgressMsg, ProgressSink, ProgressSinkExt, closure_sink},
 };
 use ferreus_rbf_utils;
@@ -143,18 +143,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let isovalue = 0.0;
 
     // Generate an isosurface directly from the RMT extractor.
-    let mesh = build_isosurface(
+    let mesh = IsosurfaceBuilder::new(
         source_points.as_ref(),
         &source_point_extents,
         resolution,
-        None,
-        isovalue,
         &mut surface_fn,
-        Some(&mut gradient_fn),
-        ClusterMethod::CurvatureWeighted,
-        BoundaryClosure::ClosePositive,
-        Some(rmt_callback.as_ref()),
-    );
+    )
+    .gradient_fn(&mut gradient_fn)
+    .cluster_method(ClusterMethod::CurvatureWeighted)
+    .boundary_closure(BoundaryClosure::ClosePositive)
+    .progress_callback(rmt_callback.as_ref())
+    .build(isovalue);
 
     //Save the isosurface out to an obj file
     let name = format!("isosurface_linear_{}m", fmt_num(resolution));

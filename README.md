@@ -57,21 +57,21 @@ Add the desired crate to your `Cargo.toml`, for example:
 
 ```toml
 [dependencies]
-ferreus_rbf = "0.3"
+ferreus_rbf = "0.4"
 ```
 
 or
 
 ```toml
 [dependencies]
-ferreus_bbfmm = "0.3"
+ferreus_bbfmm = "0.4"
 ```
 
 or
 
 ```toml
 [dependencies]
-ferreus_rmt = "0.2"
+ferreus_rmt = "0.3"
 ```
 
 Refer to crates.io for the latest published versions.

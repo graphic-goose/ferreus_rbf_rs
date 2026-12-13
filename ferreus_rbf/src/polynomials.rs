@@ -12,8 +12,16 @@ use crate::common;
 use faer::{Mat, MatRef};
 use faer::{linalg::solvers::Solve, unzip, zip};
 
+/// Evaluates the monomials at `points`.
+///
+/// `axes` is empty when every row is the value of the monomials at its point. Otherwise
+/// it gives, for each row, the axis along which the row is their derivative, or `None`
+/// for their value. The axes are those of `points`, unless `axis_directions` gives the
+/// direction of each axis in its rows, as it does for the axes of a global trend.
 pub fn evaluate_monomials(
     points: MatRef<f64>,
+    axes: &[Option<usize>],
+    axis_directions: Option<MatRef<f64>>,
     degree: &i32,
     basis_size: &usize,
     translation_factor: &[f64],
@@ -54,6 +62,31 @@ pub fn evaluate_monomials(
                 });
 
                 k += 1;
+            }
+        }
+    }
+
+    if !axes.is_empty() {
+        // The gradient of monomial `j` is the gradient of the polynomial with unit
+        // coefficient `j`.
+        let gradients = evaluate_monomial_gradients(
+            points,
+            &Mat::<f64>::identity(*basis_size, *basis_size),
+            *degree,
+            translation_factor,
+            scale_factor,
+        );
+
+        for (row, axis) in axes.iter().enumerate() {
+            if let Some(axis) = axis {
+                for j in 0..*basis_size {
+                    monomials[(row, j)] = match axis_directions {
+                        None => gradients[(row, j * d + axis)],
+                        Some(directions) => (0..d)
+                            .map(|k| directions[(*axis, k)] * gradients[(row, j * d + k)])
+                            .sum(),
+                    };
+                }
             }
         }
     }
@@ -151,6 +184,8 @@ mod tests {
 
         let monomials = evaluate_monomials(
             points.as_ref(),
+            &[],
+            None,
             &degree,
             &basis_size,
             &translation_factor,

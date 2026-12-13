@@ -90,6 +90,7 @@ def build_isosurface(
         ]
     ] = None,
     cluster_method: Optional[ClusterMethod] = ClusterMethod.CurvatureWeighted,
+    refinement_passes: Optional[int] = None,
     boundary_closure: Optional[BoundaryClosure] = BoundaryClosure.None_,
     progress_callback: Optional[Progress] = None,
 ) -> Mesh:
@@ -130,6 +131,10 @@ def build_isosurface(
         If not provided central-differences will be used to calculate gradients.
     cluster_method: ClusterMethod | ClusterMethod.CurvatureWeighted, optional
         Vertex clustering method to use. If not provided, CurvatureWeighted will be used.
+    refinement_passes : int | None, optional
+        Number of passes that move the mesh vertices onto the isosurface after meshing.
+        Each pass evaluates the function and its gradient once at every vertex. If None,
+        a single pass is performed. Use 0 to disable refinement.
     boundary_closure : BoundaryClosure | BoundaryClosure.None_, optional
         Boundary closure method to use. If None_, leaves clipped boundaries open.
     progress_callback : Progress | None, optional
@@ -157,6 +162,7 @@ def build_isosurfaces(
         ]
     ] = None,
     cluster_method: Optional[ClusterMethod] = ClusterMethod.CurvatureWeighted,
+    refinement_passes: Optional[int] = None,
     boundary_closure: Optional[BoundaryClosure] = BoundaryClosure.None_,
     progress_callback: Optional[Progress] = None,
 ) -> list[Mesh]:
@@ -200,6 +206,10 @@ def build_isosurfaces(
         If not provided central-differences will be used to calculate gradients.
     cluster_method: ClusterMethod | ClusterMethod.CurvatureWeighted, optional
         Vertex clustering method to use. If not provided, CurvatureWeighted will be used.
+    refinement_passes : int | None, optional
+        Number of passes that move the mesh vertices onto the isosurface after meshing.
+        Each pass evaluates the function and its gradient once at every vertex. If None,
+        a single pass is performed. Use 0 to disable refinement.
     boundary_closure : BoundaryClosure | BoundaryClosure.None_, optional
         Boundary closure method to use. If None_, leaves clipped boundaries open.
     progress_callback : Progress | None, optional

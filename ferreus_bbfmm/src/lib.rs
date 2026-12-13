@@ -81,11 +81,11 @@
 //!
 //! // Set the weights - this performs an upward pass through the tree
 //! // and sets the multipole coefficients
-//! tree.set_weights(weights.as_ref());
+//! tree.set_weights(weights.as_ref(), None).unwrap();
 //!
 //! // Evaluate at the source points
 //! // Perform a downward pass to set the local coefficients, then perform a leaf evaluation
-//! let target_values = tree.evaluate(weights.as_ref(), source_points.as_mat_ref()).unwrap();
+//! let target_values = tree.evaluate(weights.as_ref(), None, source_points.as_mat_ref()).unwrap();
 //!
 //! println!("Evaluated values at source locations: {:?}", target_values);
 //! ```
@@ -175,12 +175,12 @@
 //!
 //! // Set the weights - this performs an upward pass through the tree
 //! // and sets the multipole coefficients
-//! tree.set_weights(weights.as_ref());
+//! tree.set_weights(weights.as_ref(), None).unwrap();
 //!
 //! // Evaluate at the source points
 //! // Perform a downward pass to set the local coefficients, then perform a leaf evaluation
 //! // to evaluate the values and gradients at the target locations.
-//! let (target_values, gradients) = tree.evaluate_with_gradients(weights.as_ref(), source_points.as_mat_ref()).unwrap();
+//! let (target_values, gradients) = tree.evaluate_with_gradients(weights.as_ref(), None, source_points.as_mat_ref()).unwrap();
 //!
 //! println!("Evaluated values at source locations: {:?}", target_values);
 //! println!("Evaluated gradients at source locations: {:?}", gradients);
@@ -249,7 +249,7 @@
 //!
 //! // Set the weights - this performs an upward pass through the tree
 //! // and sets the multipole coefficients
-//! tree.set_weights(weights.as_ref());
+//! tree.set_weights(weights.as_ref(), None).unwrap();
 //!
 //! // For implicit modelling where a 'surface following' method of generating an isosurface
 //! // is used, the evaluator may be called many times. In this case it's more efficient to
@@ -262,7 +262,7 @@
 //! let target_points = Mat::from_fn(num_target_points, dim, |_, _| rng.random_range(-2.0..2.0));
 //!
 //! // Perform a leaf evaluation
-//! let target_values = tree.evaluate_leaves(weights.as_ref(), target_points.as_ref()).unwrap();
+//! let target_values = tree.evaluate_leaves(weights.as_ref(), None, target_points.as_ref()).unwrap();
 //!
 //! println!("Evaluated values at target locations: {:?}", target_values);
 //!
@@ -271,7 +271,7 @@
 //! let target_points = Mat::from_fn(num_target_points, dim, |_, _| rng.random_range(-2.0..2.0));
 //!
 //! // Perform another leaf evaluation
-//! let target_values = tree.evaluate_leaves(weights.as_ref(), target_points.as_ref()).unwrap();
+//! let target_values = tree.evaluate_leaves(weights.as_ref(), None, target_points.as_ref()).unwrap();
 //!
 //! println!("Evaluated values at target locations: {:?}", target_values);
 //! ```
@@ -303,8 +303,7 @@ mod utils;
 #[doc(inline)]
 pub use {
     bbfmm::{
-        FmmError, FmmParams, FmmTree, M2LCompressionType,
-        interpolation_error_for_order,
+        FmmError, FmmParams, FmmTree, M2LCompressionType, interpolation_error_for_order,
         interpolation_order_for_accuracy,
     },
     evaluation_targets::{EvaluationTargets, TargetGrid},

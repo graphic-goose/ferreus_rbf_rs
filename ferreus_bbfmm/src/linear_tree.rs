@@ -480,7 +480,10 @@ pub fn get_breakpoint_lists(
 ) -> (HashMap<u64, Vec<u64>>, HashMap<u64, Vec<u64>>) {
     // Number of sources in every cell that has any.
     let mut source_counts: HashMap<u64, usize> = HashMap::new();
-    for (&leaf, indices) in leaf_sources.iter().filter(|(_, indices)| !indices.is_empty()) {
+    for (&leaf, indices) in leaf_sources
+        .iter()
+        .filter(|(_, indices)| !indices.is_empty())
+    {
         let mut ancestor = Some(leaf);
         while let Some(key) = ancestor {
             *source_counts.entry(key).or_insert(0) += indices.len();

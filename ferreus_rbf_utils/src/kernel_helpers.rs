@@ -27,7 +27,7 @@ pub struct KernelParams {
     pub base_range: f64,
 
     /// Defined as the total sill minus the nugget.
-    /// 
+    ///
     /// Sets the overall strength of influence each point exerts. Higher values give
     /// points more weight and stronger local effects. Lower values yield smoother,
     /// less pronounced variation.

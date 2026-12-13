@@ -48,6 +48,26 @@ pub trait KernelFunction {
         None
     }
 
+    /// Optionally evaluates the value, gradient and Hessian with respect to the target
+    /// in a single call. `hessian_out` holds `D * D` entries in row-major order.
+    ///
+    /// Required for sources with gradient weights (see
+    /// [`FmmTree::set_weights`](crate::FmmTree::set_weights)),
+    /// which assume a kernel of the difference `target - source` only. Piecewise kernels
+    /// are not supported with gradient weights.
+    ///
+    /// Returns `None` if the kernel does not support Hessians.
+    #[inline(always)]
+    fn evaluate_value_gradient_hessian(
+        &self,
+        _target: RowRef<f64>,
+        _source: RowRef<f64>,
+        _gradient_out: &mut [f64],
+        _hessian_out: &mut [f64],
+    ) -> Option<f64> {
+        None
+    }
+
     /// Number of branches of a piecewise kernel.
     ///
     /// The interpolation order is chosen from the requested accuracy at the coarsest

@@ -743,6 +743,7 @@ impl From<&GlobalTrend> for ferreus_rbf::GlobalTrend {
 pub struct Coefficients {
     point_coefficients: Mat<f64>,
     poly_coefficients: Option<Mat<f64>>,
+    gradient_coefficients: Option<Mat<f64>>,
 }
 
 #[pymethods]
@@ -757,6 +758,13 @@ impl Coefficients {
         self.poly_coefficients
             .as_ref()
             .map(|poly| mat_to_numpy(poly, py))
+    }
+
+    #[getter]
+    fn gradient_coefficients<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray2<f64>>> {
+        self.gradient_coefficients
+            .as_ref()
+            .map(|gradient| mat_to_numpy(gradient, py))
     }
 }
 
@@ -775,8 +783,11 @@ impl RBFInterpolator {
         *,
         params = None,
         global_trend = None,
+        gradient_points = None,
+        gradients = None,
         progress_callback = None,
     ))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
         points: PyReadonlyArray2<'_, f64>,
@@ -784,10 +795,29 @@ impl RBFInterpolator {
         interpolant_settings: InterpolantSettings,
         params: Option<Params>,
         global_trend: Option<PyRef<GlobalTrend>>,
+        gradient_points: Option<PyReadonlyArray2<'_, f64>>,
+        gradients: Option<PyReadonlyArray2<'_, f64>>,
         progress_callback: Option<Py<Progress>>,
     ) -> PyResult<Self> {
         let points: Mat<f64> = points.into_faer().to_owned();
+        let points_shape = points.shape();
         let values = numpy_to_value_matrix(py, &values, "values")?;
+
+        if gradient_points.is_some() || gradients.is_some() {
+            if !matches!(
+                interpolant_settings.inner.kernel_type,
+                interpolant_config::RBFKernelType::Cubic
+            ) {
+                return Err(PyValueError::new_err(
+                    "gradient_points are only supported with the cubic kernel",
+                ));
+            }
+            if values.ncols() != 1 {
+                return Err(PyValueError::new_err(
+                    "gradient_points are only supported with a single value column",
+                ));
+            }
+        }
 
         let rbfib =
             ferreus_rbf::RBFInterpolator::builder(points, values, interpolant_settings.inner);
@@ -800,6 +830,27 @@ impl RBFInterpolator {
         let rbfib = match global_trend.is_some() {
             true => rbfib.global_trend(global_trend.unwrap().inner),
             false => rbfib,
+        };
+
+        let rbfib = match (gradient_points, gradients) {
+            (Some(gradient_points), Some(gradients)) => {
+                let gradient_points: Mat<f64> = gradient_points.into_faer().to_owned();
+                let gradients: Mat<f64> = gradients.into_faer().to_owned();
+                if gradient_points.ncols() != points_shape.1
+                    || gradient_points.shape() != gradients.shape()
+                {
+                    return Err(PyValueError::new_err(
+                        "gradient_points and gradients must both have shape (M, D)",
+                    ));
+                }
+                rbfib.gradient_points(gradient_points, gradients)
+            }
+            (None, None) => rbfib,
+            _ => {
+                return Err(PyValueError::new_err(
+                    "gradient_points and gradients must be given together",
+                ));
+            }
         };
 
         let rbfib = match progress_callback.is_some() {
@@ -977,7 +1028,7 @@ impl RBFInterpolator {
         ))
     }
 
-    #[pyo3(signature = (extents, resolution, isovalue, boundary_closure=None))]
+    #[pyo3(signature = (extents, resolution, isovalue, boundary_closure=None, refinement_passes=None))]
     fn build_isosurface<'py>(
         &mut self,
         py: Python<'py>,
@@ -985,6 +1036,7 @@ impl RBFInterpolator {
         resolution: f64,
         isovalue: f64,
         boundary_closure: Option<BoundaryClosure>,
+        refinement_passes: Option<usize>,
     ) -> PyResult<Py<Mesh>> {
         let extents_vec = extents.as_slice()?.to_vec();
         let boundary_closure = boundary_closure
@@ -992,14 +1044,20 @@ impl RBFInterpolator {
             .unwrap_or(RbfBoundaryClosure::None);
 
         let mesh = py.detach(|| {
-            self.inner
-                .build_isosurface(&extents_vec, resolution, isovalue, boundary_closure)
+            let mut builder = self
+                .inner
+                .isosurface_builder(&extents_vec, resolution)
+                .boundary_closure(boundary_closure);
+            if let Some(refinement_passes) = refinement_passes {
+                builder = builder.refinement_passes(refinement_passes);
+            }
+            builder.build(isovalue)
         });
 
         Py::new(py, Mesh::from(mesh))
     }
 
-    #[pyo3(signature = (extents, resolution, isovalues, boundary_closure=None))]
+    #[pyo3(signature = (extents, resolution, isovalues, boundary_closure=None, refinement_passes=None))]
     fn build_isosurfaces<'py>(
         &mut self,
         py: Python<'py>,
@@ -1007,6 +1065,7 @@ impl RBFInterpolator {
         resolution: f64,
         isovalues: Vec<f64>,
         boundary_closure: Option<BoundaryClosure>,
+        refinement_passes: Option<usize>,
     ) -> PyResult<Bound<'py, PyList>> {
         let extents_vec = extents.as_slice()?.to_vec();
         let boundary_closure = boundary_closure
@@ -1015,8 +1074,14 @@ impl RBFInterpolator {
 
         // Heavy compute without GIL
         let meshes = py.detach(|| {
-            self.inner
-                .build_isosurfaces(&extents_vec, resolution, &isovalues, boundary_closure)
+            let mut builder = self
+                .inner
+                .isosurface_builder(&extents_vec, resolution)
+                .boundary_closure(boundary_closure);
+            if let Some(refinement_passes) = refinement_passes {
+                builder = builder.refinement_passes(refinement_passes);
+            }
+            builder.build_many(&isovalues)
         });
 
         // Convert once we’re back with the GIL
@@ -1058,6 +1123,7 @@ impl RBFInterpolator {
         Coefficients {
             point_coefficients: self.inner.coefficients.point_coefficients.clone(),
             poly_coefficients: self.inner.coefficients.poly_coefficients.clone(),
+            gradient_coefficients: self.inner.coefficients.gradient_coefficients.clone(),
         }
     }
 
@@ -1136,6 +1202,7 @@ fn model_error_to_py(err: ferreus_rbf::ModelIOError) -> PyErr {
     sampling_transform=None,
     gradient_fn=None,
     cluster_method=ClusterMethod::CurvatureWeighted,
+    refinement_passes=None,
     boundary_closure=BoundaryClosure::None,
     progress_callback=None,
 ))]
@@ -1149,6 +1216,7 @@ pub fn build_isosurface<'py>(
     sampling_transform: Option<PyReadonlyArray2<'_, f64>>,
     gradient_fn: Option<Py<PyAny>>,
     cluster_method: Option<ClusterMethod>,
+    refinement_passes: Option<usize>,
     boundary_closure: Option<BoundaryClosure>,
     progress_callback: Option<Py<Progress>>,
 ) -> PyResult<Py<Mesh>> {
@@ -1245,20 +1313,29 @@ pub fn build_isosurface<'py>(
         .as_mut()
         .map(|f| f as &mut dyn FnMut(MatRef<f64>) -> (Mat<f64>, Mat<f64>));
 
-    let mesh = ferreus_rbf::isosurfacing::build_isosurface(
+    let mut builder = ferreus_rbf::isosurfacing::IsosurfaceBuilder::new(
         seed_points_mat,
         extents_slice,
         resolution,
-        sampling_transform
-            .as_ref()
-            .map(|transform| transform.as_ref()),
-        isovalue,
         &mut py_surface_fn,
-        gradient_fn_ref,
-        cluster_method.unwrap().into(),
-        boundary_closure.unwrap().into(),
-        progress_sink.as_deref(),
-    );
+    )
+    .cluster_method(cluster_method.unwrap().into())
+    .boundary_closure(boundary_closure.unwrap().into());
+
+    if let Some(refinement_passes) = refinement_passes {
+        builder = builder.refinement_passes(refinement_passes);
+    }
+    if let Some(transform) = sampling_transform.as_ref() {
+        builder = builder.sampling_transform(transform.as_ref());
+    }
+    if let Some(gradient_fn) = gradient_fn_ref {
+        builder = builder.gradient_fn(gradient_fn);
+    }
+    if let Some(sink) = progress_sink.as_deref() {
+        builder = builder.progress_callback(sink);
+    }
+
+    let mesh = builder.build(isovalue);
 
     Py::new(py, Mesh::from(mesh))
 }
@@ -1274,6 +1351,7 @@ pub fn build_isosurface<'py>(
     sampling_transform=None,
     gradient_fn=None,
     cluster_method=ClusterMethod::CurvatureWeighted,
+    refinement_passes=None,
     boundary_closure=BoundaryClosure::None,
     progress_callback=None
 ))]
@@ -1287,6 +1365,7 @@ pub fn build_isosurfaces<'py>(
     sampling_transform: Option<PyReadonlyArray2<'_, f64>>,
     gradient_fn: Option<Py<PyAny>>,
     cluster_method: Option<ClusterMethod>,
+    refinement_passes: Option<usize>,
     boundary_closure: Option<BoundaryClosure>,
     progress_callback: Option<Py<Progress>>,
 ) -> PyResult<Bound<'py, PyList>> {
@@ -1383,20 +1462,29 @@ pub fn build_isosurfaces<'py>(
         .as_mut()
         .map(|f| f as &mut dyn FnMut(MatRef<f64>) -> (Mat<f64>, Mat<f64>));
 
-    let meshes = ferreus_rbf::isosurfacing::build_isosurfaces(
+    let mut builder = ferreus_rbf::isosurfacing::IsosurfaceBuilder::new(
         seed_points_mat,
         extents_slice,
         resolution,
-        sampling_transform
-            .as_ref()
-            .map(|transform| transform.as_ref()),
-        isovalues,
         &mut py_surface_fn,
-        gradient_fn_ref,
-        cluster_method.unwrap().into(),
-        boundary_closure.unwrap().into(),
-        progress_sink.as_deref(),
-    );
+    )
+    .cluster_method(cluster_method.unwrap().into())
+    .boundary_closure(boundary_closure.unwrap().into());
+
+    if let Some(refinement_passes) = refinement_passes {
+        builder = builder.refinement_passes(refinement_passes);
+    }
+    if let Some(transform) = sampling_transform.as_ref() {
+        builder = builder.sampling_transform(transform.as_ref());
+    }
+    if let Some(gradient_fn) = gradient_fn_ref {
+        builder = builder.gradient_fn(gradient_fn);
+    }
+    if let Some(sink) = progress_sink.as_deref() {
+        builder = builder.progress_callback(sink);
+    }
+
+    let meshes = builder.build_many(&isovalues);
 
     let meshes: Vec<_> = meshes
         .into_iter()

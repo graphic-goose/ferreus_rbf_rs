@@ -68,7 +68,7 @@ impl<'de> Deserialize<'de> for SizePolicy {
 ///
 /// ### Default Values
 /// - `leaf_threshold`: `256`
-/// - `overlap_knn`: `16`
+/// - `overlap_knn`: `32`
 /// - `coarse_reduction_factor`: `10`
 /// - `coarse_threshold`: `2048`
 #[derive(Clone, Copy, Debug)]
@@ -91,7 +91,7 @@ impl Default for DDMParams {
     fn default() -> Self {
         DDMParams {
             leaf_threshold: 256,
-            overlap_knn: 16,
+            overlap_knn: 32,
             coarse_reduction_factor: 10,
             coarse_threshold: 2048,
         }
@@ -263,8 +263,9 @@ fn default_direct_eval_batch_size() -> usize {
 pub struct FmmParams {
     /// Accuracy of the far-field approximation, from which the interpolation order is chosen.
     /// `None` measures the order used for fitting (its sampled matvec error must be within
-    /// the fitting tolerance / 10) and evaluates with that order (an accuracy of the fitting
-    /// tolerance / 100 when no order was measured), both in the units of the data values.
+    /// the fitting tolerance / 10) and evaluates with the higher of that order and the order
+    /// for an accuracy of the fitting tolerance / 100 (that accuracy alone when no order was
+    /// measured), both in the units of the data values.
     pub accuracy: Option<f64>,
 
     /// Maximum number of points per cell before it is subdivided.

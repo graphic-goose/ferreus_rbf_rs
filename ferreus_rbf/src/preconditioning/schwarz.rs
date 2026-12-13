@@ -29,12 +29,18 @@ use crate::interpolant_config::InterpolantSettings;
 use faer::{Mat, MatMut, MatRef, Par};
 use rayon::iter::{IntoParallelRefMutIterator, ParallelIterator};
 
+pub(crate) enum SchwarzCycles {
+    Sawtooth,
+    Sawtooth2,
+}
+
 pub fn schwarz_preconditioner<F>(
     rg: MatRef<f64>,
     ddm_tree: &mut DDMTree,
     matvec: &F,
     interpolant_settings: &InterpolantSettings,
     ortho_poly_matrix: &Option<Mat<f64>>,
+    cycles: &SchwarzCycles,
 ) -> Mat<f64>
 where
     F: Fn(MatRef<f64>, Option<&Vec<usize>>) -> Mat<f64> + Sync,
@@ -42,47 +48,57 @@ where
     let mut sl = Mat::<f64>::zeros(rg.nrows(), rg.ncols());
 
     let coarse_idx = ddm_tree.levels.len() - 1;
+    let steps = cycle_steps(coarse_idx, &cycles);
+    let last_coarse_step = steps
+        .iter()
+        .rposition(|&level| level == coarse_idx)
+        .unwrap();
 
-    let coarse_level_indices = ddm_tree.levels[coarse_idx].point_indices.clone();
+    for (step, &level) in steps.iter().enumerate() {
+        // Each visit corrects the residual that the corrections so far have left at the
+        // points of its level.
+        let residuals = match step {
+            0 => rg.to_owned(),
+            _ => rg - matvec(sl.as_ref(), Some(&ddm_tree.levels[level].point_indices)),
+        };
 
-    if coarse_idx > 0 {
-        let mut first_fine_level = true;
-        // Iterate from the finest level to the second coarsest level.
-        for i in 0..coarse_idx {
-            let residuals = match first_fine_level {
-                true => {
-                    first_fine_level = false;
-                    rg.to_owned()
-                }
-                false => rg - matvec(sl.as_ref(), Some(&ddm_tree.levels[i].point_indices)),
-            };
-
+        if level == coarse_idx {
+            // Only the last solve of the coarsest level returns the poly 'tail' coefficients.
+            sl += solve_coarse_level(residuals, ddm_tree, step == last_coarse_step);
+        } else {
             sl += solve_fine_level(
                 residuals,
                 ddm_tree,
-                &i,
+                &level,
                 interpolant_settings,
                 ortho_poly_matrix,
             );
-
-            // Use the coarse level as a smoother, but only return the poly 'tail'
-            // coefficients if this iteration is the coarsest of the fine levels.
-            sl += solve_coarse_level(
-                rg - matvec(sl.as_ref(), Some(&coarse_level_indices)),
-                ddm_tree,
-                i == coarse_idx - 1,
-            );
         }
-    } else {
-        // Just a single coarse domain, so solve directly.
-        sl += solve_coarse_level(
-            rg - matvec(sl.as_ref(), Some(&coarse_level_indices)),
-            ddm_tree,
-            true,
-        );
     }
 
     sl
+}
+
+/// The levels visited by one application of the preconditioner, in
+/// order, with `coarse` the index of the coarsest level.
+/// Sawtooth: each fine level from the finest down, each followed by the coarsest level.
+/// Sawtooth2: a Sawtooth pass, followed by another Sawtooth pass starting at the second finest level.
+fn cycle_steps(coarse: usize, cycles: &SchwarzCycles) -> Vec<usize> {
+    fn saw(from: usize, coarse: usize) -> Vec<usize> {
+        (from..coarse).flat_map(|level| [level, coarse]).collect()
+    }
+
+    let mut steps = match cycles {
+        SchwarzCycles::Sawtooth => saw(0, coarse),
+        SchwarzCycles::Sawtooth2 => [saw(0, coarse), saw(1, coarse)].concat(),
+    };
+    if coarse == 0 || steps.is_empty() {
+        steps = vec![coarse];
+    }
+    if !steps.contains(&coarse) {
+        steps.push(coarse);
+    }
+    steps
 }
 
 fn solve_fine_level(

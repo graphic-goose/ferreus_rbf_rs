@@ -165,6 +165,37 @@ impl KernelFunction for CubicRbfKernel {
         scale_in_place(gradient_out, factor);
         Some(r2 * r)
     }
+
+    #[inline(always)]
+    fn evaluate_value_gradient_hessian(
+        &self,
+        target: RowRef<f64>,
+        source: RowRef<f64>,
+        gradient_out: &mut [f64],
+        hessian_out: &mut [f64],
+    ) -> Option<f64> {
+        let r2 = fill_diff_and_distance_sq(target, source, gradient_out);
+
+        if r2 <= f64::EPSILON {
+            gradient_out.fill(0.0);
+            hessian_out.fill(0.0);
+            return Some(0.0);
+        }
+
+        // The Hessian of r^3 is 3 r I + (3 / r) d d^T for the difference d.
+        let r = r2.sqrt();
+        let factor = 3.0 * r;
+        let outer = 3.0 / r;
+        let dims = gradient_out.len();
+        for a in 0..dims {
+            for b in 0..dims {
+                let identity = if a == b { factor } else { 0.0 };
+                hessian_out[a * dims + b] = identity + outer * gradient_out[a] * gradient_out[b];
+            }
+        }
+        scale_in_place(gradient_out, factor);
+        Some(r2 * r)
+    }
 }
 
 impl KernelFromParams for CubicRbfKernel {

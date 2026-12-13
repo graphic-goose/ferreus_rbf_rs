@@ -497,6 +497,18 @@ class Coefficients:
         """
         ...
 
+    @property
+    def gradient_coefficients(self) -> Optional[npt.NDArray[np.float64]]:
+        """Access the RBF coefficients for the gradient points.
+
+        Returns
+        -------
+        Optional[npt.NDArray[np.float64]]
+            Array with shape (M, D), if gradient points were given, where M is
+            the number of gradient points and D is the dimensionality.
+        """
+        ...
+
 class RBFInterpolator:
     """
     Radial basis function (RBF) interpolator.
@@ -521,6 +533,8 @@ class RBFInterpolator:
         interpolant_settings: InterpolantSettings,
         params: Optional[Params] = None,
         global_trend: Optional[GlobalTrend] = None,
+        gradient_points: Optional[npt.NDArray[np.float64]] = None,
+        gradients: Optional[npt.NDArray[np.float64]] = None,
         progress_callback: Optional[Progress] = None,
     ) -> RBFInterpolator:
         """
@@ -538,6 +552,18 @@ class RBFInterpolator:
             Solver and algorithm parameters, by default None
         global_trend : Optional[GlobalTrend], optional
             Optional global trend transform (anisotropy / rotation), by default None
+        gradient_points : Optional[npt.NDArray[np.float64]], optional
+            Coordinates with shape (M, D) at which the gradient of the interpolant is
+            constrained, making this a Hermite RBF interpolator, by default None.
+            Must be given together with ``gradients``. Only supported with the cubic
+            kernel, a single value column. The fitting accuracy applies to values and gradients
+            alike; with a [`GlobalTrend`][ferreus_rbf.GlobalTrend] it applies to the gradients
+            along the axes of the trend. Gradient points that duplicate one another are
+            removed, keeping the first, unless ``test_unique`` is off in
+            [`Params`][ferreus_rbf.config.Params].
+        gradients : Optional[npt.NDArray[np.float64]], optional
+            Gradient of the interpolant at each gradient point with shape (M, D),
+            by default None
         progress_callback : Optional[Progress]
             Optional callback for reporting solver progress, by default None            
         """
@@ -992,6 +1018,7 @@ class RBFInterpolator:
         resolution: float,
         isovalue: float,
         boundary_closure: Optional[BoundaryClosure] = None,
+        refinement_passes: Optional[int] = None,
     ) -> Mesh:
         """Extract an isosurface using regularised marching tetrahedra.
 
@@ -1005,6 +1032,10 @@ class RBFInterpolator:
             Scalar level to extract.
         boundary_closure : BoundaryClosure | None, optional
             Boundary closure method to use. If None, leaves clipped boundaries open.
+        refinement_passes : int | None, optional
+            Number of passes that move the mesh vertices onto the isosurface after meshing.
+            Each pass evaluates the function and its gradient once at every vertex. If None,
+            a single pass is performed. Use 0 to disable refinement.
 
         Returns
         -------
@@ -1019,6 +1050,7 @@ class RBFInterpolator:
         resolution: float,
         isovalues: list[float],
         boundary_closure: Optional[BoundaryClosure] = None,
+        refinement_passes: Optional[int] = None,
     ) -> list[Mesh]:
         """Convenience wrapper for [`build_isosurface`][ferreus_rbf.RBFInterpolator.build_isosurface] that
         can extract multiple meshes from a list of isovalues at once.
@@ -1033,6 +1065,10 @@ class RBFInterpolator:
             list of scalar levels to extract.
         boundary_closure : BoundaryClosure | None, optional
             Boundary closure method to use. If None, leaves clipped boundaries open.
+        refinement_passes : int | None, optional
+            Number of passes that move the mesh vertices onto the isosurface after meshing.
+            Each pass evaluates the function and its gradient once at every vertex. If None,
+            a single pass is performed. Use 0 to disable refinement.
 
         Returns
         -------

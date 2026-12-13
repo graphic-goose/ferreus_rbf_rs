@@ -32,12 +32,27 @@ use std::{
 };
 
 use crate::{
-    common, config::DDMParams, domain::Domain, global_trend::GlobalTrendTransform,
-    interpolant_config::InterpolantSettings, rtree,
+    common::{self, SystemLayout},
+    config::DDMParams,
+    domain::Domain,
+    global_trend::GlobalTrendTransform,
+    interpolant_config::InterpolantSettings,
+    rtree,
 };
 
 use faer::{Mat, MatRef, RowRef};
 use ferreus_rbf_utils;
+
+/// The most points a leaf may hold among its gradient points for them all to be
+/// selected for the next level.
+///
+/// The coefficients of a leaf are orthogonal to the polynomials, and a gradient has no
+/// part in the constant: the coefficients of the points of a leaf sum to zero. One
+/// point alone in a leaf is left without a correction, and a few are left with little
+/// of one, so that only a coarser level can correct them. Without this the solver
+/// stalls with up to about three points to a leaf; selecting up to four or more
+/// converges as fast as any larger number does.
+const MAX_SPARSE_VALUE_NODES: usize = 8;
 
 /// A single level in the DDM.
 pub struct Level {
@@ -67,14 +82,28 @@ pub struct DDMTree {
 
 impl DDMTree {
     /// Builds a DDM hierarchy over `points`.
+    ///
+    /// `points` are the nodes of the system `layout`. The nodes are partitioned, and
+    /// with gradient points the indices of each level and domain are then replaced by
+    /// those of the rows of its nodes.
     pub fn new(
         points: MatRef<f64>,
         interpolant_settings: &Arc<InterpolantSettings>,
         ddm_params: DDMParams,
         global_trend: &Option<GlobalTrendTransform>,
+        layout: SystemLayout,
     ) -> Self {
         let (num_points, points_ncols) = points.shape();
-        let coarse_threshold = ddm_params.coarse_threshold;
+
+        // The sizes in the parameters count rows of the system, and it is the nodes that
+        // are partitioned. A gradient point has a row for each axis, so with gradient
+        // points the sizes are divided by the average number of rows of a node, which
+        // keeps the size of the domains that of a system of as many values.
+        let rows_per_node = layout.num_rows() as f64 / layout.num_nodes() as f64;
+        let in_nodes = |size: usize| ((size as f64 / rows_per_node).ceil() as usize).max(1);
+        let coarse_threshold = in_nodes(ddm_params.coarse_threshold);
+        let leaf_threshold = in_nodes(ddm_params.leaf_threshold);
+        let overlap_knn = in_nodes(ddm_params.overlap_knn);
 
         let mut levels: Vec<Level> = Vec::new();
 
@@ -158,7 +187,7 @@ impl DDMTree {
 
                 // If splitting would still produce leaves above the threshold, keep splitting;
                 // otherwise, accept as leaves.
-                if num_domain_points as f64 >= 2.0 * ddm_params.leaf_threshold as f64 {
+                if num_domain_points as f64 >= 2.0 * leaf_threshold as f64 {
                     active_domains.extend(new_domains);
                 } else {
                     new_domains.iter_mut().for_each(|domain| {
@@ -208,8 +237,7 @@ impl DDMTree {
                     let source_owner = *owner_map.get(source_index).unwrap();
                     let coordinates: Vec<f64> = points.row(*source_index).iter().copied().collect();
 
-                    for (target_index, _) in rtree.nearest(&coordinates, ddm_params.overlap_knn + 1)
-                    {
+                    for (target_index, _) in rtree.nearest(&coordinates, overlap_knn + 1) {
                         if target_index == *source_index {
                             continue;
                         }
@@ -254,8 +282,22 @@ impl DDMTree {
 
                 let sample_size = num_domain_internal_points.min(domain_coarse_quotas[i]);
 
+                // A leaf with few points among its gradient points cannot correct them,
+                // see `MAX_SPARSE_VALUE_NODES`, so they go to the next level.
+                let value_nodes: Vec<usize> = internal_indices
+                    .iter()
+                    .copied()
+                    .filter(|&node| node < layout.num_values)
+                    .collect();
+                let has_sparse_values = layout.num_gradients > 0
+                    && !value_nodes.is_empty()
+                    && value_nodes.len() < internal_indices.len()
+                    && value_nodes.len() <= MAX_SPARSE_VALUE_NODES;
+
                 let mut coarse_indices = if sample_size == 0 {
                     Vec::new()
+                } else if has_sparse_values {
+                    select_with_value_nodes(points, &internal_indices, &value_nodes, sample_size)
                 } else {
                     let selected_indices = {
                         // Approach here is to get the closest point to the center of the domain,
@@ -312,9 +354,30 @@ impl DDMTree {
                 ]);
             }
 
+            if layout.num_gradients > 0 {
+                fine_level.point_indices = layout.node_rows(&fine_level.point_indices);
+
+                for domain in fine_level.leaf_domains.iter_mut() {
+                    domain.internal_points_mask = domain
+                        .overlapping_point_indices
+                        .iter()
+                        .zip(&domain.internal_points_mask)
+                        .flat_map(|(&node, &mask)| layout.rows_of(node).map(move |_| mask))
+                        .collect();
+                    domain.overlapping_point_indices =
+                        layout.node_rows(&domain.overlapping_point_indices);
+                }
+            }
+
             // Factorise all leaves at this level.
             fine_level.leaf_domains.par_iter_mut().for_each(|domain| {
-                domain.factorise(points, interpolant_settings.clone(), false, &global_trend);
+                domain.factorise(
+                    points,
+                    interpolant_settings.clone(),
+                    false,
+                    &global_trend,
+                    layout,
+                );
             });
 
             levels.push(fine_level);
@@ -324,13 +387,20 @@ impl DDMTree {
 
             assert_eq!(level_course_points.len(), num_level_coarse_points);
 
+            keep_value_node(
+                layout,
+                points,
+                &mut level_course_points,
+                &active_point_indices,
+            );
+
             // The per-leaf coarse selections become the next level’s active set.
             active_point_indices = level_course_points;
         }
 
         // Once the number of active points is less than the coarse threshold then
         // build a single domain for the coarse level.
-        let mut coarse_level = Level::new(&active_point_indices);
+        let mut coarse_level = Level::new(&layout.node_rows(&active_point_indices));
 
         let mut coarse_domain = Domain::new(coarse_level.point_indices.clone());
         coarse_domain.internal_points_mask =
@@ -341,6 +411,7 @@ impl DDMTree {
             interpolant_settings.clone(),
             interpolant_settings.basis_size != 0,
             &global_trend,
+            layout,
         );
 
         coarse_level.leaf_domains.push(coarse_domain);
@@ -460,6 +531,71 @@ fn get_domain_coarse_quotas(domain_sizes: &[usize], num_coarse_points: usize) ->
     domain_quotas
 }
 
+/// Selects `sample_size` of the `internal` nodes of a leaf for the next level: its
+/// `value_nodes` first, then the others by farthest point sampling from the one
+/// nearest their centre.
+fn select_with_value_nodes(
+    nodes: MatRef<f64>,
+    internal: &[usize],
+    value_nodes: &[usize],
+    sample_size: usize,
+) -> Vec<usize> {
+    let sample = |candidates: &[usize], count: usize| -> Vec<usize> {
+        if count == 0 || candidates.is_empty() {
+            return Vec::new();
+        }
+        let candidate_points = ferreus_rbf_utils::select_mat_rows(nodes, &candidates.to_vec());
+        let center = get_centroid(&candidate_points);
+        let distances: Vec<f64> = candidate_points
+            .row_iter()
+            .map(|row| ferreus_rbf_utils::get_distance(RowRef::from_slice(center.as_slice()), row))
+            .collect();
+        let center_index = ferreus_rbf_utils::argmin(&distances, &None);
+        common::farthest_point_sampling(
+            &candidate_points,
+            &count.min(candidates.len()),
+            &center_index,
+        )
+        .iter()
+        .map(|&index| candidates[index])
+        .collect()
+    };
+
+    let mut selected = sample(value_nodes, sample_size);
+    let others: Vec<usize> = internal
+        .iter()
+        .copied()
+        .filter(|node| !value_nodes.contains(node))
+        .collect();
+    selected.extend(sample(&others, sample_size - selected.len()));
+    selected
+}
+
+/// Keeps a point among the nodes selected for a coarse level, by replacing the
+/// selected node closest to one if only gradient points were selected. Only a value
+/// determines the constant of the polynomial.
+fn keep_value_node(
+    layout: SystemLayout,
+    nodes: MatRef<f64>,
+    selected: &mut Vec<usize>,
+    active: &[usize],
+) {
+    let is_value = |node: &usize| *node < layout.num_values;
+    if selected.is_empty() || selected.iter().any(is_value) {
+        return;
+    }
+    let Some(&value_node) = active.iter().find(|&node| is_value(node)) else {
+        return;
+    };
+
+    let distances: Vec<f64> = selected
+        .iter()
+        .map(|&node| ferreus_rbf_utils::get_distance(nodes.row(node), nodes.row(value_node)))
+        .collect();
+    selected[ferreus_rbf_utils::argmin(&distances, &None)] = value_node;
+    selected.sort();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,6 +604,14 @@ mod tests {
     use rand::{Rng, SeedableRng, rngs::StdRng};
     use std::collections::HashSet;
     use std::sync::Arc;
+
+    fn values_only(points: &Mat<f64>) -> SystemLayout {
+        SystemLayout {
+            num_values: points.nrows(),
+            num_gradients: 0,
+            dims: points.ncols(),
+        }
+    }
 
     fn generate_interpolant_settings() -> Arc<InterpolantSettings> {
         Arc::new(InterpolantSettings::builder(RBFKernelType::Spheroidal).build())
@@ -498,7 +642,13 @@ mod tests {
 
         let n = 100;
         let points = generate_points(n, dim);
-        let ddm = DDMTree::new(points.as_ref(), &interpolant_settings, params, &None);
+        let ddm = DDMTree::new(
+            points.as_ref(),
+            &interpolant_settings,
+            params,
+            &None,
+            values_only(&points),
+        );
 
         for (lvl_idx, level) in ddm.levels.iter().enumerate() {
             let mut union_internal: Vec<usize> = level
@@ -544,7 +694,13 @@ mod tests {
         };
         let interpolant_settings = generate_interpolant_settings();
         let points = generate_points(96, dim);
-        let ddm = DDMTree::new(points.as_ref(), &interpolant_settings, params, &None);
+        let ddm = DDMTree::new(
+            points.as_ref(),
+            &interpolant_settings,
+            params,
+            &None,
+            values_only(&points),
+        );
 
         for (lvl_idx, level) in ddm.levels.iter().enumerate() {
             let mut seen = HashSet::<usize>::new();
@@ -588,6 +744,7 @@ mod tests {
             &interpolant_settings,
             params.clone(),
             &None,
+            values_only(&points),
         );
 
         if let Some(lvl0) = ddm.levels.first() {
@@ -633,7 +790,13 @@ mod tests {
         };
         let interpolant_settings = generate_interpolant_settings();
         let points = generate_points(96, dim);
-        let ddm = DDMTree::new(points.as_ref(), &interpolant_settings, params, &None);
+        let ddm = DDMTree::new(
+            points.as_ref(),
+            &interpolant_settings,
+            params,
+            &None,
+            values_only(&points),
+        );
 
         // active set shrinks and is subset of previous
         for w in ddm.levels.windows(2) {
@@ -702,7 +865,13 @@ mod tests {
             coarse_reduction_factor: 128,
             coarse_threshold: 25, // >= npoints -> no fine levels
         };
-        let ddm = DDMTree::new(points.as_ref(), &interpolant_settings, params, &None);
+        let ddm = DDMTree::new(
+            points.as_ref(),
+            &interpolant_settings,
+            params,
+            &None,
+            values_only(&points),
+        );
         assert_eq!(ddm.levels.len(), 1, "only coarse level expected");
         assert_eq!(
             ddm.levels[0].leaf_domains.len(),

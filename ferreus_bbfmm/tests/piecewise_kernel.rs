@@ -1,3 +1,14 @@
+/////////////////////////////////////////////////////////////////////////////////////////////
+//
+// Tests the far field of a piecewise kernel that declares its breakpoint against direct
+// summation.
+//
+// Created on: 10 Dec 2026     Author: Daniel Owen
+//
+// Copyright (c) 2026, Maptek Pty Ltd. All rights reserved. Licensed under the MIT License.
+//
+/////////////////////////////////////////////////////////////////////////////////////////////
+
 //! Verifies the far field of a piecewise kernel: values and gradients agree with direct
 //! summation when the kernel declares its breakpoint, on a tree whose cells the
 //! breakpoint cuts at several levels.
@@ -133,9 +144,9 @@ fn errors<K: KernelFunction + Send + Sync + Copy>(
     };
     // Empty cells are kept, so that targets away from the sources can be evaluated.
     let mut tree = FmmTree::new(points.clone(), 1e-6, kernel, false, None, Some(params));
-    tree.set_weights(weights.as_ref());
+    tree.set_weights(weights.as_ref(), None).unwrap();
     let (values, gradients) = tree
-        .evaluate_with_gradients(weights.as_ref(), targets.as_ref())
+        .evaluate_with_gradients(weights.as_ref(), None, targets.as_ref())
         .unwrap();
 
     let mut direct_values = Mat::<f64>::zeros(m, nrhs);

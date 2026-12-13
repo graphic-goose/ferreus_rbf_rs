@@ -112,9 +112,11 @@ pub fn tri_tri_intersect(t1: Triangle3, t2: Triangle3) -> bool {
         return false;
     }
 
-    // Parallel planes (including coplanar) are excluded for "proper" intersections.
+    // Parallel planes (including coplanar) are excluded for "proper" intersections. The normals
+    // are not unit length, so the test is on the sine of the angle between the planes. An
+    // absolute test would treat every pair of small triangles as parallel.
     let dir = n1.cross(n2);
-    if dir.dot(dir) <= EPSILON * EPSILON {
+    if dir.dot(dir) <= EPSILON * EPSILON * n1.dot(n1) * n2.dot(n2) {
         return false;
     }
 
@@ -141,7 +143,10 @@ pub fn tri_tri_intersect(t1: Triangle3, t2: Triangle3) -> bool {
     (isect10, isect11) = sort_pair(isect10, isect11);
     (isect20, isect21) = sort_pair(isect20, isect21);
 
+    // The overlap is compared with the shorter of the two intervals, so that touching contact is
+    // excluded at any triangle size.
     let overlap_start = isect10.max(isect20);
     let overlap_end = isect11.min(isect21);
-    overlap_end - overlap_start > EPSILON
+    let shorter_interval = (isect11 - isect10).min(isect21 - isect20);
+    overlap_end - overlap_start > EPSILON * shorter_interval
 }

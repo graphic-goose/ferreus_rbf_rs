@@ -76,7 +76,7 @@ class DDMParams:
     Default values when [`DDMParams`][ferreus_rbf.config.DDMParams] isn't provided to [`RBFInterpolator`][ferreus_rbf.RBFInterpolator]: 
 
     - `leaf_threshold`: `256`  
-    - `overlap_knn`: `16`  
+    - `overlap_knn`: `32`  
     - `coarse_reduction_factor`: `10`  
     - `coarse_threshold`: `2048`     
 
@@ -120,16 +120,17 @@ class FmmParams:
     the solver's first matrix-vector product is compared with direct sums at 300 sampled
     points, and the order is the lowest expected to keep that error within the fitting
     tolerance / 10. The order is then checked at that value and raised one step at a time
-    while each step at least halves the error. Evaluators reuse the fitted order; a model
-    without one (solved directly, or saved by an earlier version) evaluates with an accuracy
-    of the fitting tolerance / 100. Both are in the units of the data values (a relative tolerance is
+    while each step at least halves the error. Evaluators use the higher of the fitted
+    order and the order for an accuracy of the fitting tolerance / 100; a model without a fitted
+    order (solved directly, or saved by an earlier version) evaluates with that accuracy alone.
+    Both are in the units of the data values (a relative tolerance is
     scaled by the root mean square of the data values). Setting `accuracy` chooses the
     order from the kernel's interpolation error alone, for fitting and evaluation; an
     accuracy that is too loose may stall solver convergence.  
     
     Default values when [`FmmParams`][ferreus_rbf.config.FmmParams] isn't provided to [`RBFInterpolator`][ferreus_rbf.RBFInterpolator]: 
     
-    - `accuracy`: `None` (fitting order measured and reused for evaluation)  
+    - `accuracy`: `None` (fitting order measured; evaluation uses at least that order)  
     - `max_points_per_cell`: `SizePolicy.Auto`  
     - `compression_type`: [`FmmCompressionType.ACA`][ferreus_rbf.config.FmmCompressionType.ACA]  
     - `eval_chunk_size`: `1024`  
@@ -139,8 +140,9 @@ class FmmParams:
     accuracy : Optional[float]
         Accuracy of the far-field approximation, from which the interpolation order is chosen.
         `None` measures the order used for fitting (its sampled matvec error must be within
-        the fitting tolerance / 10) and evaluates with that order (an accuracy of the fitting
-        tolerance / 100 when no order was measured), both in the units of the data values.
+        the fitting tolerance / 10) and evaluates with the higher of that order and the order
+        for an accuracy of the fitting tolerance / 100 (that accuracy alone when no order was
+        measured), both in the units of the data values.
     max_points_per_cell : SizePolicy
         Maximum number of points per cell before it is subdivided.
         For fitting, Auto uses max(256, the largest power of two <= interpolation_order^dimensions).
