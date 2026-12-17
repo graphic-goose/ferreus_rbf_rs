@@ -8,6 +8,10 @@ Below is a gallery of example workflows. Click any image or title to view the fu
 
     [![RBF-interpolated Franke surface](assets/images/franke_surface.png)](examples/franke_2d.md)
 
+-   [**Gradient points 2D example**](examples/gradient_points_2d.md)
+
+    [![RBF without and with gradient points](assets/images/gradient_points_2d.png)](examples/gradient_points_2d.md)
+
 -   [**Isosurface linear interpolant**](examples/isosurface_linear.md)
 
     [![Isosurface linear interpolant](assets/images/isosurface_linear.png)](examples/isosurface_linear.md)

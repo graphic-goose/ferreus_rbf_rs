@@ -138,7 +138,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     //Save the isosurface out to an obj file
     let name = format!("albatite_isosurface_global_trend_{}m", fmt_num(resolution));
-    let outpath = cwd.join("examples").join(format!("{}.obj", &name));
+    let outpath = cwd.join(format!("{}.obj", &name));
     mesh.save_obj(outpath, &name)?;
 
     Ok(())

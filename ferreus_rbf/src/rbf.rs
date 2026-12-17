@@ -456,9 +456,11 @@ pub struct RBFInterpolator {
     #[serde(default, with = "crate::serde_faer_mat::option")]
     pub gradients: Option<Mat<f64>>,
 
-    /// Interpolation order measured for the fitting FMM. Evaluators use at least this order
+    /// Interpolation order measured for the fitting FMM, or for the evaluator by
+    /// [`RBFInterpolator::from_coefficients`] and, for a model saved without it,
+    /// [`RBFInterpolator::load_model`]. Evaluators use at least this order
     /// unless [`FmmParams::accuracy`](crate::config::FmmParams::accuracy) is set. `None` when no
-    /// order was measured (explicit accuracy, a direct solve, or a model saved without it).
+    /// order was measured (explicit accuracy, a direct solve, or direct evaluation).
     #[serde(default)]
     fitted_interpolation_order: Option<usize>,
 
@@ -996,6 +998,11 @@ impl RBFInterpolator {
     /// previous 'build' or external source) and want to perform evaluation
     /// without re-solving the system.
     ///
+    /// When evaluation will use the FMM and
+    /// [`FmmParams::accuracy`](crate::config::FmmParams::accuracy) is `None`, the error of the
+    /// FMM is measured here against direct sums at a sample of the source points, and its
+    /// order is raised if needed to bring that error within the fitting tolerance / 10.
+    ///
     /// ### Parameters
     /// - `points`: Coordinates of the data points used to solve the system.
     /// - `coefficients`: Pre-solved [`Coefficients`] containing point and
@@ -1005,8 +1012,8 @@ impl RBFInterpolator {
     ///   coefficients, and `None` otherwise.
     /// - `interpolant_settings`: Configuration of the RBF kernel, must match
     ///   the settings used when solving.
-    /// - `params`: Optional solver/algorithm parameters (used for thread pool
-    ///   configuration during evaluation).
+    /// - `params`: Optional solver and algorithm parameters. Only those for evaluation are
+    ///   used: the FMM parameters, and the threshold and batch size for direct evaluation.
     /// - `target_extents`: Optional target domain extents to use for building
     ///   the evaluator. If provided, the evaluator will be built with the union
     ///   of source point extents and target extents. Format:
@@ -1081,6 +1088,8 @@ impl RBFInterpolator {
                 common::get_cheb_cube_scaling_factors(&interpolator.source_nodes());
         }
 
+        interpolator.measure_evaluation_order();
+
         // If target extents are provided, build evaluator with union of source and target extents
         if let Some(target_ext) = target_extents {
             let source_extents =
@@ -1114,16 +1123,137 @@ impl RBFInterpolator {
             FittingAccuracyType::Absolute => fitting_accuracy.tolerance,
             // A relative tolerance is a fraction of the initial mismatch, the data values,
             // so it is scaled by their root mean square.
-            FittingAccuracyType::Relative => {
-                let mut num_values = self.point_values.nrows() * self.point_values.ncols();
-                let mut sum_of_squares = self.point_values.norm_l2().powi(2);
-                if let Some(gradients) = &self.gradients {
-                    num_values += gradients.nrows() * gradients.ncols();
-                    sum_of_squares += gradients.norm_l2().powi(2);
-                }
-                fitting_accuracy.tolerance * (sum_of_squares / num_values as f64).sqrt()
+            FittingAccuracyType::Relative => fitting_accuracy.tolerance * self.data_rms(),
+        }
+    }
+
+    /// Internal: the root mean square of the data values and any gradients.
+    ///
+    /// An interpolator made by [`RBFInterpolator::from_coefficients`] has no data values, so
+    /// they are recovered at a sample of the source nodes by evaluating the interpolant there,
+    /// with the nugget added back. The sums are direct, as this is used to choose the order
+    /// of the FMM.
+    fn data_rms(&self) -> f64 {
+        let rms = |data: &[&Mat<f64>]| {
+            let num_values: usize = data.iter().map(|m| m.nrows() * m.ncols()).sum();
+            let sum_of_squares: f64 = data.iter().map(|m| m.norm_l2().powi(2)).sum();
+            (sum_of_squares / num_values as f64).sqrt()
+        };
+
+        if self.point_values.nrows() > 0 {
+            return match &self.gradients {
+                Some(gradients) => rms(&[&self.point_values, gradients]),
+                None => rms(&[&self.point_values]),
+            };
+        }
+
+        match self.evaluate_at_node_sample(self.direct_evaluator()) {
+            (values, Some(gradients)) => rms(&[&values, &gradients]),
+            (values, None) => rms(&[&values]),
+        }
+    }
+
+    /// Internal: evaluates the interpolant with `kernel` at a sample of the source nodes.
+    ///
+    /// Returns the values at the sampled value nodes, with the nugget added back, and the
+    /// gradients at the sampled gradient nodes, if any.
+    fn evaluate_at_node_sample(&self, kernel: KernelEvaluator) -> (Mat<f64>, Option<Mat<f64>>) {
+        let layout = self.layout();
+        let num_nodes = layout.num_nodes();
+        let num_samples = NODE_SAMPLES.min(num_nodes);
+        let (value_nodes, gradient_nodes): (Vec<usize>, Vec<usize>) = (0..num_samples)
+            .map(|k| k * num_nodes / num_samples)
+            .partition(|&node| node < layout.num_values);
+
+        let nodes = self.source_nodes();
+        let mut evaluator = Evaluator {
+            kernel,
+            node_weights: self.node_weights(),
+        };
+        let mut evaluate = |sample: &Vec<usize>, evaluate_gradients: bool| {
+            let targets = ferreus_rbf_utils::select_mat_rows(nodes.as_mat_ref(), sample);
+            _evaluate(EvaluatorParams {
+                evaluator: &mut evaluator,
+                target_points: EvaluationTargets::Points(targets.as_ref()),
+                coefficients: &self.coefficients,
+                interpolant_settings: &self.interpolant_settings,
+                translation_factor: &self.translation_factor,
+                scale_factor: &self.scale_factor,
+                evaluate_gradients,
+                add_nugget: false,
+                global_trend: &self.global_trend,
+                evaluator_mode: FmmEvaluatorMode::Full,
+            })
+            .unwrap_or_else(panic_on_fmm_error)
+        };
+
+        let mut values = evaluate(&value_nodes, false).0;
+        let nugget = self.interpolant_settings.nugget;
+        for (row, &node) in value_nodes.iter().enumerate() {
+            for col in 0..values.ncols() {
+                values[(row, col)] += nugget * self.coefficients.point_coefficients[(node, col)];
             }
         }
+
+        let gradients = match gradient_nodes.is_empty() {
+            true => None,
+            false => evaluate(&gradient_nodes, true).1,
+        };
+        (values, gradients)
+    }
+
+    /// Internal: measures the interpolation order that the FMM evaluator needs, and stores it
+    /// as [`Self::fitted_interpolation_order`]. Does nothing if an order is already stored,
+    /// if evaluation is direct, or if the FMM accuracy is set explicitly.
+    ///
+    /// The order for the FMM accuracy bounds the error of the kernel and not that of the
+    /// weighted sum, so it can be too low when the weights are large. The error of the sum is
+    /// measured against direct sums at a sample of the source nodes. While it is above the
+    /// target, the order is raised to the lowest one predicted to meet it, as in
+    /// [`select_fitting_order`], as long as that meets the target or at least halves the error.
+    fn measure_evaluation_order(&mut self) {
+        if self.fitted_interpolation_order.is_some()
+            || self.layout().num_nodes() < self.params.direct_eval_threshold
+            || self.params.fmm_params.accuracy.is_some()
+        {
+            return;
+        }
+
+        let kernel_params: KernelParams = (*self.interpolant_settings).into();
+        let extents = self.source_extents();
+        let kernel_error =
+            |order: usize| FmmTree::interpolation_error_for_order(kernel_params, order, &extents);
+        let accuracy = self.fmm_accuracy();
+        let target = self.fitting_tolerance() * FITTING_MATVEC_ERROR_FRACTION;
+
+        let (exact_values, exact_gradients) = self.evaluate_at_node_sample(self.direct_evaluator());
+        let mut measure = |order: usize| {
+            self.fitted_interpolation_order = Some(order);
+            let evaluator = self._setup_evaluator(false, None, FmmEvaluatorMode::Full, None);
+            let (values, gradients) = self.evaluate_at_node_sample(evaluator.kernel);
+            let error = (values - &exact_values).norm_max();
+            match (gradients, &exact_gradients) {
+                (Some(gradients), Some(exact)) => error.max((gradients - exact).norm_max()),
+                _ => error,
+            }
+        };
+
+        let mut order =
+            FmmTree::interpolation_order_for_accuracy(kernel_params, accuracy, &extents);
+        let mut error = measure(order);
+        let max_order = *FITTING_ORDERS.end();
+        while error > target && order < max_order {
+            let scale = error / kernel_error(order);
+            let next_order = (order + 1..max_order)
+                .find(|&p| scale * kernel_error(p) <= target)
+                .unwrap_or(max_order);
+            let next_error = measure(next_order);
+            if next_error > target && next_error > 0.5 * error {
+                break;
+            }
+            (order, error) = (next_order, next_error);
+        }
+        self.fitted_interpolation_order = Some(order);
     }
 
     #[doc(hidden)]
@@ -1220,6 +1350,19 @@ impl RBFInterpolator {
         tree
     }
 
+    /// Internal: a direct evaluator over the source nodes.
+    fn direct_evaluator(&self) -> KernelEvaluator {
+        let source_points = match &self.global_trend {
+            Some(gt) => Arc::new(gt.transform_points(self.source_nodes().as_mat_ref())),
+            None => self.source_nodes(),
+        };
+        KernelEvaluator::Direct {
+            source_points,
+            kernel_params: (*self.interpolant_settings).into(),
+            batch_size: self.params.direct_eval_batch_size,
+        }
+    }
+
     /// Internal: build and configure an evaluator.
     ///
     /// If the number of source points is less than the [`Params::direct_eval_threshold`] paramameter then
@@ -1234,15 +1377,7 @@ impl RBFInterpolator {
         let node_weights = self.node_weights();
 
         let kernel = if self.layout().num_nodes() < self.params.direct_eval_threshold {
-            let source_points = match &self.global_trend {
-                Some(gt) => Arc::new(gt.transform_points(self.source_nodes().as_mat_ref())),
-                None => self.source_nodes(),
-            };
-            KernelEvaluator::Direct {
-                source_points,
-                kernel_params: (*self.interpolant_settings).into(),
-                batch_size: self.params.direct_eval_batch_size,
-            }
+            self.direct_evaluator()
         } else {
             let mut tree = self._setup_fmmtree(sparse, extents, target_points);
             let (weights, gradient_weights) = source_weights(&self.coefficients, &node_weights);
@@ -1293,7 +1428,7 @@ impl RBFInterpolator {
     /// bounding boxes to ensure all targets can be assigned to tree boxes.
     ///
     /// ### Returns
-    /// A `(n_targets × n_value_channels)` matrix of interpolated values.
+    /// A `(n_targets × n_value_columns)` matrix of interpolated values.
     ///
     /// ### Accuracy & performance
     /// For repeated evaluations (e.g. meshing, isosurfacing), prefer
@@ -1349,7 +1484,9 @@ impl RBFInterpolator {
     /// bounding boxes to ensure all targets can be assigned to tree boxes.
     ///
     /// ### Returns
-    /// A `(n_targets × n_value_channels)` matrix of interpolated values.
+    /// - A `(n_targets × n_value_columns)` matrix of interpolated values.
+    /// - A `(n_targets × (n_value_columns * D))` matrix of gradients, ordered by value
+    ///   column and then by axis.
     ///
     /// ### Accuracy & performance
     /// For repeated evaluations (e.g. meshing, isosurfacing), prefer
@@ -1404,7 +1541,7 @@ impl RBFInterpolator {
     /// - When `add_nugget = false`, you observe the smoothed/regularised fit.
     ///
     /// ### Returns
-    /// A `(n_sources × n_value_channels)` matrix of values at the training sites.
+    /// A `(n_sources × n_value_columns)` matrix of values at the training sites.
     ///
     /// ### Notes
     /// This path uses a sparse/leaf-only evaluation strategy optimized for
@@ -1551,7 +1688,7 @@ impl RBFInterpolator {
     ///   coordinate matrix. Output rows use **C order**, with the last axis varying fastest.
     ///
     /// ### Returns
-    /// A `(n_targets × n_value_channels)` matrix of interpolated values.
+    /// A `(n_targets × n_value_columns)` matrix of interpolated values.
     ///
     /// ### Errors
     /// - If the bounds or spacing are invalid, the grid dimensionality differs from
@@ -1620,9 +1757,9 @@ impl RBFInterpolator {
     ///   coordinate matrix. Output rows use **C order**, with the last axis varying fastest.
     ///
     /// ### Returns
-    /// A pair of matrices: values of shape `(n_targets × n_value_channels)` and
-    /// gradients of shape `(n_targets × (n_value_channels * dimensions))`.
-    /// Gradient columns are grouped by value channel, with one column per axis.
+    /// A pair of matrices: values of shape `(n_targets × n_value_columns)` and
+    /// gradients of shape `(n_targets × (n_value_columns * dimensions))`.
+    /// Gradient columns are grouped by value column, with one column per axis.
     ///
     /// ### Errors
     /// - If the bounds or spacing are invalid, the grid dimensionality differs from
@@ -1692,7 +1829,7 @@ impl RBFInterpolator {
     ///   coordinate matrix. Output rows use **C order**, with the last axis varying fastest.
     ///
     /// ### Returns
-    /// A `(n_targets × n_value_channels)` matrix of interpolated values.
+    /// A `(n_targets × n_value_columns)` matrix of interpolated values.
     ///
     /// ### Errors
     /// - If the bounds or spacing are invalid, the grid dimensionality differs from
@@ -1754,9 +1891,9 @@ impl RBFInterpolator {
     ///   coordinate matrix. Output rows use **C order**, with the last axis varying fastest.
     ///
     /// ### Returns
-    /// A pair of matrices: values of shape `(n_targets × n_value_channels)` and
-    /// gradients of shape `(n_targets × (n_value_channels * dimensions))`.
-    /// Gradient columns are grouped by value channel, with one column per axis.
+    /// A pair of matrices: values of shape `(n_targets × n_value_columns)` and
+    /// gradients of shape `(n_targets × (n_value_columns * dimensions))`.
+    /// Gradient columns are grouped by value column, with one column per axis.
     ///
     /// ### Errors
     /// - If the bounds or spacing are invalid, the grid dimensionality differs from
@@ -2078,13 +2215,21 @@ impl RBFInterpolator {
 
     /// Load an interpolator from a versioned **JSON envelope**, validating format & version.
     ///
-    /// If `progress` is `Some`, installs the sink into `self.params.progress_callback`
-    /// on the returned model so subsequent long-running operations (solve, surface
-    /// extraction, etc.) can report progress.
+    /// If `progress` is `Some`, the returned model reports the progress of subsequent
+    /// isosurface extractions to it.
     ///
     /// ### Validation
     /// - Fails if `format != JSON_FORMAT_NAME` or `version` is not one of the supported
     ///   versions: the current `JSON_VERSION` and the one before it.
+    ///
+    /// ### Models saved by version 0.3
+    /// Spheroidal models with a nugget are rejected with `VersionMismatch`, and must be fitted
+    /// again. Version 0.3 fitted them with the total sill instead of the partial sill (the
+    /// total sill minus the nugget).
+    ///
+    /// Version 0.3 did not save the interpolation order of the FMM. For a model without one,
+    /// it is measured here as in [`RBFInterpolator::from_coefficients`], which makes loading
+    /// slower. Saving the loaded model keeps the order.
     ///
     /// ### Errors
     /// - Returns `ModelIOError::{Open, Parse, FormatMismatch, VersionMismatch}` as appropriate.
@@ -2115,6 +2260,13 @@ impl RBFInterpolator {
             })?;
 
         // Validate envelope
+        if env.format != JSON_FORMAT_NAME {
+            return Err(ModelIOError::FormatMismatch {
+                path: path_ref.to_path_buf(),
+                found: env.format,
+                expected: JSON_FORMAT_NAME,
+            });
+        }
         if !SUPPORTED_JSON_VERSIONS.contains(&env.version) {
             return Err(ModelIOError::VersionMismatch {
                 path: path_ref.to_path_buf(),
@@ -2124,6 +2276,23 @@ impl RBFInterpolator {
         }
 
         let mut model = env.model;
+
+        // The coefficients of these models were solved with the total sill instead of the
+        // partial sill, so the model has to be fitted again.
+        if env.version <= LAST_TOTAL_SILL_JSON_VERSION
+            && model.interpolant_settings.kernel_type
+                == crate::interpolant_config::RBFKernelType::Spheroidal
+            && model.interpolant_settings.nugget != 0.0
+        {
+            return Err(ModelIOError::VersionMismatch {
+                path: path_ref.to_path_buf(),
+                found: env.version,
+                expected: JSON_VERSION,
+            });
+        }
+
+        model.measure_evaluation_order();
+
         if let Some(sink) = progress {
             model.progress_callback = Some(sink);
         }
@@ -2526,6 +2695,10 @@ const FITTING_MATVEC_ERROR_FRACTION: f64 = 0.1;
 /// Number of rows at which the error of the fitting matvec is measured.
 const FITTING_ORDER_SAMPLES: usize = 300;
 
+/// Number of source nodes at which an interpolator without data values is evaluated, to measure
+/// the size of the data and the error of the FMM evaluator.
+const NODE_SAMPLES: usize = 300;
+
 /// Range of interpolation orders considered when choosing the fitting order, matching
 /// the range `ferreus_bbfmm` chooses from.
 const FITTING_ORDERS: std::ops::RangeInclusive<usize> = 2..=16;
@@ -2846,6 +3019,10 @@ const JSON_FORMAT_NAME: &str = "ferreus_rbf.json";
 const JSON_VERSION: u32 = 3;
 const SUPPORTED_JSON_VERSIONS: &[u32] = &[2, 3];
 
+/// The last version whose spheroidal models were fitted with the total sill instead of the
+/// partial sill (the total sill minus the nugget).
+const LAST_TOTAL_SILL_JSON_VERSION: u32 = 2;
+
 /// Borrowing envelope for SAVE (no clone of the model).
 #[derive(Serialize)]
 struct JsonEnvelopeRef<'a, T: ?Sized> {
@@ -2897,7 +3074,9 @@ pub enum ModelIOError {
         found: String,
         expected: &'static str,
     },
-    /// The JSON `version` field does not match the supported version.
+    /// The JSON `version` field does not match the supported version, or the model is a
+    /// spheroidal one with a nugget from a version that fitted those with the total sill
+    /// instead of the partial sill.
     VersionMismatch {
         path: PathBuf,
         found: u32,
@@ -2937,6 +3116,18 @@ impl fmt::Display for ModelIOError {
                 expected,
                 path.display()
             ),
+            // Other models of this version are supported.
+            ModelIOError::VersionMismatch { path, found, .. }
+                if *found == LAST_TOTAL_SILL_JSON_VERSION =>
+            {
+                write!(
+                    f,
+                    "spheroidal models with a nugget saved as version {} were fitted with the \
+                     total sill instead of the partial sill and must be fitted again: {}",
+                    found,
+                    path.display()
+                )
+            }
             ModelIOError::VersionMismatch {
                 path,
                 found,

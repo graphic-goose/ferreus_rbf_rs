@@ -46,13 +46,22 @@ let mut rbfi = RBFInterpolator::builder(source_points, source_values, interpolan
 
 # Saving and loading an RBFInterpolator to disc:
 
-```rust ignore
+```rust no_run
+# use ferreus_rbf::{
+#     RBFInterpolator, RBFTestFunctions, generate_random_points,
+#     interpolant_config::{InterpolantSettings, RBFKernelType},
+# };
+# let source_points = generate_random_points(100, 2, Some(42));
+# let source_values = RBFTestFunctions::franke_2d(&source_points);
+# let interpolant_settings = InterpolantSettings::builder(RBFKernelType::Linear).build();
+# let rbfi = RBFInterpolator::builder(source_points, source_values, interpolant_settings).build();
 // Save to JSON
 let model_save_path = std::path::PathBuf::from("rbf_model.json");
 
 rbfi.save_model(&model_save_path)?;
 
-let mut loaded_rbfi = RBFInterpolator::load_model(model_save_path)?;
+let mut loaded_rbfi = RBFInterpolator::load_model(model_save_path, None)?;
+# Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
 # Getting progress updates from the inteprolator

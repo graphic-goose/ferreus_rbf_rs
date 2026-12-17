@@ -81,7 +81,7 @@ class GlobalTrend:
     **Note:** All angles are specified in **degrees**.    
     """    
     @classmethod
-    def one(major_ratio: float) -> "GlobalTrend": 
+    def one(cls, major_ratio: float) -> "GlobalTrend": 
         """
         A 1D global trend.
 
@@ -99,7 +99,7 @@ class GlobalTrend:
         ...
     
     @classmethod
-    def two(rotation_angle: float, major_ratio: float, minor_ratio: float) -> "GlobalTrend": 
+    def two(cls, rotation_angle: float, major_ratio: float, minor_ratio: float) -> "GlobalTrend": 
         """
         A 2D global trend.
 
@@ -123,6 +123,7 @@ class GlobalTrend:
     
     @classmethod
     def three(
+        cls,
         dip: float,
         dip_direction: float,
         pitch: float,
@@ -206,8 +207,8 @@ class RBFTestFunctions:
     1. Bozzini, Mira & Rossini, Milvia. (2002). *Testing methods for 3D scattered data interpolation.* 20, 111-135.
     """
 
-    @classmethod
-    def franke_2d(self, xy: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+    @staticmethod
+    def franke_2d(points: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
         r"""
         Franke's two-dimensional test function:
 
@@ -232,7 +233,7 @@ class RBFTestFunctions:
 
         Parameters
         ----------
-        xy : (N, 2) float64 ndarray
+        points : (N, 2) float64 ndarray
             Points in the unit square ``[0, 1]^2``.
 
         Returns
@@ -242,8 +243,8 @@ class RBFTestFunctions:
         """
         ...
 
-    @classmethod
-    def f1_3d(self, xyz: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+    @staticmethod
+    def f1_3d(points: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
         r"""
         3D Franke-like test function:
 
@@ -269,7 +270,7 @@ class RBFTestFunctions:
 
         Parameters
         ----------
-        xyz : (N, 3) float64 ndarray
+        points : (N, 3) float64 ndarray
             Points in the unit cube ``[0, 1]^3``.
 
         Returns
@@ -279,8 +280,8 @@ class RBFTestFunctions:
         """
         ...
 
-    @classmethod
-    def f2_3d(self, xyz: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+    @staticmethod
+    def f2_3d(points: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
         r"""
         $$
         F(x,y,z) = 
@@ -293,7 +294,7 @@ class RBFTestFunctions:
 
         Parameters
         ----------
-        xyz : (N, 3) float64 ndarray
+        points : (N, 3) float64 ndarray
             Points in the unit cube ``[0, 1]^3``.
 
         Returns
@@ -302,8 +303,8 @@ class RBFTestFunctions:
         """
         ...
 
-    @classmethod
-    def f3_3d(self, xyz: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+    @staticmethod
+    def f3_3d(points: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
         r"""
         $$
         F(x,y,z) =
@@ -316,7 +317,7 @@ class RBFTestFunctions:
 
         Parameters
         ----------
-        xyz : (N, 3) float64 ndarray
+        points : (N, 3) float64 ndarray
             Points in the unit cube ``[0, 1]^3``.
 
         Returns
@@ -325,8 +326,8 @@ class RBFTestFunctions:
         """
         ...
 
-    @classmethod
-    def f4_3d(self, xyz: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+    @staticmethod
+    def f4_3d(points: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
         r"""
         $$
         F(x,y,z) =
@@ -343,7 +344,7 @@ class RBFTestFunctions:
 
         Parameters
         ----------
-        xyz : (N, 3) float64 ndarray
+        points : (N, 3) float64 ndarray
             Points in the unit cube ``[0, 1]^3``.
 
         Returns
@@ -352,8 +353,8 @@ class RBFTestFunctions:
         """
         ...
 
-    @classmethod
-    def f5_3d(self, xyz: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+    @staticmethod
+    def f5_3d(points: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
         r"""
         $$
         F(x,y,z) =
@@ -370,7 +371,7 @@ class RBFTestFunctions:
 
         Parameters
         ----------
-        xyz : (N, 3) float64 ndarray
+        points : (N, 3) float64 ndarray
             Points in the unit cube ``[0, 1]^3``.
 
         Returns
@@ -379,8 +380,8 @@ class RBFTestFunctions:
         """
         ...
 
-    @classmethod
-    def f6_3d(self, xyz: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+    @staticmethod
+    def f6_3d(points: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
         r"""
         $$
         F(x,y,z) =
@@ -401,7 +402,7 @@ class RBFTestFunctions:
 
         Parameters
         ----------
-        xyz : (N, 3) float64 ndarray
+        points : (N, 3) float64 ndarray
             Points in the unit cube ``[0, 1]^3``.
 
         Returns
@@ -410,8 +411,8 @@ class RBFTestFunctions:
         """
         ...
 
-    @classmethod
-    def f7_3d(self, xyz: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+    @staticmethod
+    def f7_3d(points: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
         r"""
         Sigmoidal test function:
 
@@ -430,7 +431,7 @@ class RBFTestFunctions:
 
         Parameters
         ----------
-        xyz : (N, 3) float64 ndarray
+        points : (N, 3) float64 ndarray
             Points in the unit cube ``[0, 1]^3``.
 
         Returns
@@ -439,8 +440,8 @@ class RBFTestFunctions:
         """
         ...
 
-    @classmethod
-    def f8_3d(self, xyz: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+    @staticmethod
+    def f8_3d(points: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
         r"""
         Peak function (independent of ``z``):
 
@@ -458,7 +459,7 @@ class RBFTestFunctions:
 
         Parameters
         ----------
-        xyz : (N, 3) float64 ndarray
+        points : (N, 3) float64 ndarray
             Points in the unit cube ``[0, 1]^3``.
 
         Returns
@@ -531,12 +532,13 @@ class RBFInterpolator:
         points: npt.NDArray[np.float64],
         values: npt.NDArray[np.float64],
         interpolant_settings: InterpolantSettings,
+        *,
         params: Optional[Params] = None,
         global_trend: Optional[GlobalTrend] = None,
         gradient_points: Optional[npt.NDArray[np.float64]] = None,
         gradients: Optional[npt.NDArray[np.float64]] = None,
         progress_callback: Optional[Progress] = None,
-    ) -> RBFInterpolator:
+    ) -> None:
         """
         Parameters
         ----------
@@ -556,7 +558,7 @@ class RBFInterpolator:
             Coordinates with shape (M, D) at which the gradient of the interpolant is
             constrained, making this a Hermite RBF interpolator, by default None.
             Must be given together with ``gradients``. Only supported with the cubic
-            kernel, a single value column. The fitting accuracy applies to values and gradients
+            kernel and a single value column. The fitting accuracy applies to values and gradients
             alike; with a [`GlobalTrend`][ferreus_rbf.GlobalTrend] it applies to the gradients
             along the axes of the trend. Gradient points that duplicate one another are
             removed, keeping the first, unless ``test_unique`` is off in
@@ -667,7 +669,7 @@ class RBFInterpolator:
         """
         ...
 
-    def evaluate_at_source(self, add_nugget: Optional[bool] = False) -> npt.NDArray[np.float64]:
+    def evaluate_at_source(self, *, add_nugget: bool = False) -> npt.NDArray[np.float64]:
         """Evaluate the interpolant **at the original source points**.
 
         Useful for **convergence checks** and diagnostics.
@@ -1102,9 +1104,15 @@ class RBFInterpolator:
         """Load an interpolator from a versioned **JSON envelope**, validating format & version,
         saved using [save_model][ferreus_rbf.RBFInterpolator.save_model].
 
-        If `progress` is `Some`, installs the sink into `self.params.progress_callback`
-        on the returned model so subsequent long-running operations (evaluation, surface
-        extraction, etc.) can report progress.
+        If `progress_callback` is given, the returned model reports the progress of subsequent
+        isosurface extractions to it.
+
+        Spheroidal models with a nugget that were saved by version 0.3 raise an `OSError`, and
+        must be fitted again. Version 0.3 fitted them with the total sill instead of the
+        partial sill.
+
+        Version 0.3 did not save the interpolation order of the FMM. For a large model without
+        one, it is measured when loading, which is slower. Saving the loaded model keeps it.
 
         Parameters
         ----------

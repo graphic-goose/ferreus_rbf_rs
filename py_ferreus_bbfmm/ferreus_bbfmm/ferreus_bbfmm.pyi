@@ -288,9 +288,10 @@ class KernelParams:
     def __init__(
         self,
         kernel_type: FmmKernelType,
-        spheroidal_order: Optional[SpheroidalOrder],
-        base_range: Optional[float],
-        partial_sill: Optional[float],
+        *,
+        spheroidal_order: Optional[SpheroidalOrder] = None,
+        base_range: Optional[float] = None,
+        partial_sill: Optional[float] = None,
     ) -> None: ...
 
 class TargetGrid:

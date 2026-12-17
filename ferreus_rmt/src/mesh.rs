@@ -38,8 +38,6 @@ impl Mesh {
         let (nv, dv) = self.vertices.shape();
         let (nf, k) = self.facets.shape();
 
-        println!("nv: {:?}, mf: {:?}", nv, nf);
-
         if dv != 3 {
             return Err(Error::new(
                 ErrorKind::InvalidInput,

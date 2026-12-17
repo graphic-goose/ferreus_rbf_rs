@@ -1178,16 +1178,7 @@ fn model_error_to_py(err: ferreus_rbf::ModelIOError) -> PyErr {
             expected,
             path.display()
         )),
-        VersionMismatch {
-            path,
-            found,
-            expected,
-        } => PyOSError::new_err(format!(
-            "unsupported version {} (expected {}) in {}",
-            found,
-            expected,
-            path.display()
-        )),
+        VersionMismatch { .. } => PyOSError::new_err(err.to_string()),
     }
 }
 

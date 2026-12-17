@@ -301,6 +301,7 @@ class InterpolantSettings:
     def __init__(
         self,
         kernel_type: RBFKernelType,
+        *,
         spheroidal_order: Optional[SpheroidalOrder] = None,
         drift: Optional[Drift] = None,
         nugget: Optional[float] = None,

@@ -121,8 +121,10 @@ class FmmParams:
     points, and the order is the lowest expected to keep that error within the fitting
     tolerance / 10. The order is then checked at that value and raised one step at a time
     while each step at least halves the error. Evaluators use the higher of the fitted
-    order and the order for an accuracy of the fitting tolerance / 100; a model without a fitted
-    order (solved directly, or saved by an earlier version) evaluates with that accuracy alone.
+    order and the order for an accuracy of the fitting tolerance / 100. For a loaded model
+    that was saved without an order, the order is measured in the same way if the FMM will
+    be used for evaluation. A model that was just solved directly evaluates with that
+    accuracy alone.
     Both are in the units of the data values (a relative tolerance is
     scaled by the root mean square of the data values). Setting `accuracy` chooses the
     order from the kernel's interpolation error alone, for fitting and evaluation; an
@@ -181,6 +183,7 @@ class Params:
     def __init__(
         self,
         kernel_type: RBFKernelType,
+        *,
         solver_type: Optional[Solvers] = None,
         ddm_params: Optional[DDMParams] = None,
         fmm_params: Optional[FmmParams] = None,
